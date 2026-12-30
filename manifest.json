@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.umitstasci.omaproxy",
+  "name": "OmaProxy",
+  "version": "1.0.0",
+  "author": "umitstasci",
+  "license": "MIT",
+  "description": "Connect to VLESS, VMess, Trojan, Shadowsocks and Hysteria2 servers from the bar. Route all internet traffic through a sing-box TUN tunnel, or switch the desktop to a system proxy.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "OmaProxy",
+    "description": "Server profiles, share-link import, full manual SNI/TLS/Reality/transport options, TUN or system-proxy mode, latency checks and one-click connect.",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

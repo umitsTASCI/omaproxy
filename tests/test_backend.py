@@ -1,0 +1,437 @@
+#!/usr/bin/env python3
+"""Unit tests for the OmaProxy backend.
+
+Run from the plugin directory:
+    python3 -m unittest discover -s tests -v
+
+The tests never touch the user's config, state, gsettings, Hyprland env or
+sing-box process: every side effect goes through a temp directory or is
+captured by a stub.
+"""
+
+import base64
+import importlib.machinery
+import importlib.util
+import json
+import os
+import stat
+import tempfile
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = ROOT / "scripts" / "omaproxy"
+
+_TMP = tempfile.TemporaryDirectory(prefix="omaproxy-test-")
+os.environ["OMAPROXY_CONFIG_DIR"] = str(Path(_TMP.name) / "config")
+os.environ["OMAPROXY_STATE_DIR"] = str(Path(_TMP.name) / "state")
+os.environ["XDG_CONFIG_HOME"] = str(Path(_TMP.name) / "xdg-config")
+os.environ["XDG_STATE_HOME"] = str(Path(_TMP.name) / "xdg-state")
+os.environ.pop("OMAPROXY_SING_BOX", None)
+
+_loader = importlib.machinery.SourceFileLoader("omaproxy_backend", str(SCRIPT))
+_spec = importlib.util.spec_from_loader(_loader.name, _loader)
+backend = importlib.util.module_from_spec(_spec)
+_loader.exec_module(backend)
+
+
+def b64(value):
+    return base64.b64encode(value.encode("utf-8")).decode("ascii")
+
+
+class ParseLinkTests(unittest.TestCase):
+    def test_vless_reality(self):
+        raw = backend.parse_link(
+            "vless://11111111-2222-3333-4444-555555555555@example.com:443"
+            "?security=reality&sni=example.com&pbk=PUBKEY&sid=abcd&fp=chrome"
+            "&flow=xtls-rprx-vision&type=tcp#Reality%20Node"
+        )
+        profile = backend.normalize_profile(raw)
+        self.assertEqual(profile["type"], "vless")
+        self.assertEqual(profile["name"], "Reality Node")
+        self.assertEqual(profile["flow"], "xtls-rprx-vision")
+        self.assertTrue(profile["tls"]["enabled"])
+        self.assertTrue(profile["tls"]["reality"]["enabled"])
+        self.assertEqual(profile["tls"]["reality"]["public_key"], "PUBKEY")
+        self.assertEqual(profile["tls"]["reality"]["short_id"], "abcd")
+
+    def test_vless_ws_tls(self):
+        raw = backend.parse_link(
+            "vless://11111111-2222-3333-4444-555555555555@example.com:443"
+            "?security=tls&sni=example.com&type=ws&path=%2Fws&host=cdn.example.com"
+            "&alpn=h2,http/1.1#WS"
+        )
+        profile = backend.normalize_profile(raw)
+        self.assertEqual(profile["transport"]["type"], "ws")
+        self.assertEqual(profile["transport"]["path"], "/ws")
+        self.assertEqual(profile["transport"]["host"], "cdn.example.com")
+        self.assertEqual(profile["tls"]["alpn"], ["h2", "http/1.1"])
+
+    def test_vmess_grpc(self):
+        payload = b64(json.dumps({
+            "v": "2",
+            "ps": "VMess Node",
+            "add": "example.org",
+            "port": "443",
+            "id": "11111111-2222-3333-4444-555555555555",
+            "aid": "0",
+            "scy": "auto",
+            "net": "grpc",
+            "path": "mygrpc",
+            "tls": "tls",
+            "sni": "example.org",
+        }))
+        profile = backend.normalize_profile(backend.parse_link("vmess://" + payload))
+        self.assertEqual(profile["type"], "vmess")
+        self.assertEqual(profile["transport"]["type"], "grpc")
+        self.assertEqual(profile["transport"]["service_name"], "mygrpc")
+        self.assertTrue(profile["tls"]["enabled"])
+        self.assertEqual(profile["tls"]["server_name"], "example.org")
+
+    def test_trojan_password_and_tls(self):
+        profile = backend.normalize_profile(
+            backend.parse_link("trojan://secretpass@example.com:443?sni=example.com#T")
+        )
+        self.assertEqual(profile["type"], "trojan")
+        self.assertEqual(profile["password"], "secretpass")
+        self.assertTrue(profile["tls"]["enabled"])
+
+    def test_shadowsocks_base64(self):
+        profile = backend.normalize_profile(
+            backend.parse_link("ss://" + b64("aes-256-gcm:secret") + "@example.com:8388#SS")
+        )
+        self.assertEqual(profile["type"], "shadowsocks")
+        self.assertEqual(profile["method"], "aes-256-gcm")
+        self.assertEqual(profile["password"], "secret")
+        self.assertFalse(profile["tls"]["enabled"])
+
+    def test_shadowsocks_plain_userinfo(self):
+        profile = backend.normalize_profile(
+            backend.parse_link("ss://" + b64("aes-128-gcm:pass word") + "@example.com:8388")
+        )
+        self.assertEqual(profile["password"], "pass word")
+
+    def test_shadowsocks_plugin_rejected(self):
+        link = "ss://" + b64("aes-256-gcm:secret") + "@example.com:8388?plugin=obfs-local"
+        with self.assertRaises(ValueError):
+            backend.parse_link(link)
+
+    def test_hysteria2(self):
+        profile = backend.normalize_profile(
+            backend.parse_link("hysteria2://secretpass@example.com:443?sni=example.com#HY2")
+        )
+        self.assertEqual(profile["type"], "hysteria2")
+        self.assertEqual(profile["password"], "secretpass")
+        self.assertTrue(profile["tls"]["enabled"])
+
+    def test_rejects_unknown_and_multiline(self):
+        for bad in ["http://example.com", "vless://x@example.com:443\nfoo", "", "vless://"]:
+            with self.assertRaises(ValueError):
+                backend.parse_link(bad)
+
+
+class ValidationTests(unittest.TestCase):
+    def base(self):
+        return {
+            "type": "vless",
+            "server": "example.com",
+            "server_port": 443,
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "tls": {"enabled": True},
+            "transport": {"type": "tcp"},
+        }
+
+    def test_valid_profile_fills_defaults(self):
+        profile = backend.normalize_profile(self.base())
+        self.assertEqual(profile["name"], "example.com:443")
+        self.assertEqual(profile["tls"]["reality"]["enabled"], False)
+        self.assertEqual(profile["transport"]["type"], "tcp")
+
+    def test_control_chars_and_bad_port(self):
+        data = self.base()
+        data["name"] = "bad\nname"
+        with self.assertRaises(ValueError):
+            backend.normalize_profile(data)
+        data = self.base()
+        data["server_port"] = 70000
+        with self.assertRaises(ValueError):
+            backend.normalize_profile(data)
+        data = self.base()
+        data["server"] = "bad host"
+        with self.assertRaises(ValueError):
+            backend.normalize_profile(data)
+
+    def test_flow_needs_tcp_and_tls(self):
+        data = self.base()
+        data["flow"] = "xtls-rprx-vision"
+        data["transport"] = {"type": "ws", "path": "/ws"}
+        with self.assertRaises(ValueError):
+            backend.normalize_profile(data)
+        data = self.base()
+        data["flow"] = "xtls-rprx-vision"
+        data["tls"] = {"enabled": False}
+        with self.assertRaises(ValueError):
+            backend.normalize_profile(data)
+
+    def test_reality_requirements(self):
+        data = self.base()
+        data["tls"] = {"enabled": True, "server_name": "example.com", "reality": {"enabled": True, "public_key": ""}}
+        with self.assertRaises(ValueError):
+            backend.normalize_profile(data)
+        data = self.base()
+        data["tls"] = {"enabled": True, "server_name": "", "reality": {"enabled": True, "public_key": "PUBKEY"}}
+        with self.assertRaises(ValueError):
+            backend.normalize_profile(data)
+        data = self.base()
+        data["type"] = "shadowsocks"
+        data["method"] = "aes-256-gcm"
+        data["password"] = "x"
+        data["tls"] = {"enabled": True, "server_name": "example.com", "reality": {"enabled": True, "public_key": "PUBKEY"}}
+        with self.assertRaises(ValueError):
+            backend.normalize_profile(data)
+
+    def test_protocol_forced_tls(self):
+        data = {"type": "trojan", "server": "example.com", "server_port": 443, "password": "pw", "tls": {"enabled": False}}
+        self.assertTrue(backend.normalize_profile(data)["tls"]["enabled"])
+        data = {"type": "shadowsocks", "server": "example.com", "server_port": 8388, "password": "pw", "method": "aes-256-gcm", "tls": {"enabled": True}}
+        self.assertFalse(backend.normalize_profile(data)["tls"]["enabled"])
+        data = {"type": "hysteria2", "server": "example.com", "server_port": 443, "password": "pw", "tls": {"enabled": False}}
+        self.assertTrue(backend.normalize_profile(data)["tls"]["enabled"])
+
+
+class SingBoxConfigTests(unittest.TestCase):
+    def profile(self, **overrides):
+        data = {
+            "name": "Test",
+            "type": "vless",
+            "server": "example.com",
+            "server_port": 443,
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "flow": "xtls-rprx-vision",
+            "tls": {
+                "enabled": True,
+                "server_name": "example.com",
+                "alpn": ["h2", "http/1.1"],
+                "fingerprint": "chrome",
+                "reality": {"enabled": True, "public_key": "PUBKEY", "short_id": "abcd"},
+            },
+            "transport": {"type": "tcp", "path": "", "host": "", "service_name": ""},
+        }
+        data.update(overrides)
+        return backend.normalize_profile(data)
+
+    def test_proxy_mode_config(self):
+        cfg = backend.build_singbox_config(self.profile(), "proxy", 2080)
+        types = [inbound["type"] for inbound in cfg["inbounds"]]
+        self.assertEqual(types, ["mixed"])
+        self.assertEqual(cfg["inbounds"][0]["listen_port"], 2080)
+        self.assertEqual(cfg["dns"]["final"], "dns-local")
+        self.assertNotIn("detour", cfg["dns"]["servers"][0])
+        self.assertEqual(cfg["route"]["final"], "proxy")
+        outbound = cfg["outbounds"][0]
+        self.assertEqual(outbound["tag"], "proxy")
+        self.assertEqual(outbound["flow"], "xtls-rprx-vision")
+        self.assertTrue(outbound["tls"]["reality"]["enabled"])
+        self.assertEqual(outbound["tls"]["utls"], {"enabled": True, "fingerprint": "chrome"})
+
+    def test_tun_mode_config(self):
+        cfg = backend.build_singbox_config(self.profile(), "tun", 2081)
+        inbounds = {inbound["tag"]: inbound for inbound in cfg["inbounds"]}
+        self.assertIn("tun-in", inbounds)
+        self.assertIn("mixed-in", inbounds)
+        tun = inbounds["tun-in"]
+        self.assertTrue(tun["auto_route"])
+        self.assertTrue(tun["strict_route"])
+        self.assertEqual(tun["interface_name"], "omaproxy0")
+        self.assertIn("10.0.0.0/8", tun["route_exclude_address"])
+        self.assertEqual(cfg["dns"]["final"], "dns-proxy")
+        dns_proxy = next(server for server in cfg["dns"]["servers"] if server["tag"] == "dns-proxy")
+        self.assertEqual(dns_proxy["detour"], "proxy")
+        actions = [rule.get("action") for rule in cfg["route"]["rules"]]
+        self.assertIn("sniff", actions)
+        self.assertIn("hijack-dns", actions)
+
+    def test_transports(self):
+        ws = backend.build_singbox_config(self.profile(
+            type="vless", flow="",
+            tls={"enabled": True, "server_name": "example.com", "fingerprint": "firefox", "reality": {"enabled": False}},
+            transport={"type": "ws", "path": "/ws", "host": "cdn.example.com"},
+        ), "proxy", 2080)["outbounds"][0]["transport"]
+        self.assertEqual(ws, {"type": "ws", "path": "/ws", "headers": {"Host": "cdn.example.com"}})
+
+        grpc = backend.build_singbox_config(self.profile(
+            type="vless", flow="",
+            tls={"enabled": True, "server_name": "example.com", "reality": {"enabled": False}},
+            transport={"type": "grpc", "service_name": "svc"},
+        ), "proxy", 2080)["outbounds"][0]["transport"]
+        self.assertEqual(grpc, {"type": "grpc", "service_name": "svc"})
+
+        http = backend.build_singbox_config(self.profile(
+            type="vless", flow="",
+            tls={"enabled": True, "server_name": "example.com", "reality": {"enabled": False}},
+            transport={"type": "http", "path": "/h", "host": "cdn.example.com"},
+        ), "proxy", 2080)["outbounds"][0]["transport"]
+        self.assertEqual(http, {"type": "http", "path": "/h", "host": ["cdn.example.com"]})
+
+        upgrade = backend.build_singbox_config(self.profile(
+            type="vless", flow="",
+            tls={"enabled": True, "server_name": "example.com", "reality": {"enabled": False}},
+            transport={"type": "httpupgrade", "path": "/u", "host": "cdn.example.com"},
+        ), "proxy", 2080)["outbounds"][0]["transport"]
+        self.assertEqual(upgrade, {"type": "httpupgrade", "path": "/u", "host": "cdn.example.com"})
+
+
+class StateAndSystemTests(unittest.TestCase):
+    def setUp(self):
+        for path in (backend.CONFIG_FILE, backend.STATE_FILE, backend.SB_CONFIG, backend.LOG_FILE):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        try:
+            backend.ENV_FILE.unlink()
+        except OSError:
+            pass
+        self.cleaned = []
+
+    def tearDown(self):
+        self.cleaned = []
+
+    def test_config_roundtrip_and_active_validation(self):
+        cfg = backend.default_config()
+        profile = backend.normalize_profile({
+            "type": "vless", "server": "example.com", "server_port": 443,
+            "uuid": "11111111-2222-3333-4444-555555555555", "tls": {"enabled": True},
+        })
+        profile["id"] = "p-one"
+        cfg["profiles"].append(profile)
+        cfg["settings"]["active_profile"] = "p-one"
+        cfg["settings"]["mode"] = "proxy"
+        cfg["settings"]["port"] = 2085
+        backend.save_config(cfg)
+        loaded = backend.load_config()
+        self.assertEqual(len(loaded["profiles"]), 1)
+        self.assertEqual(loaded["profiles"][0]["id"], "p-one")
+        self.assertEqual(loaded["settings"]["active_profile"], "p-one")
+        self.assertEqual(loaded["settings"]["port"], 2085)
+        self.assertEqual(stat.S_IMODE(os.stat(backend.CONFIG_FILE).st_mode), 0o600)
+
+    def test_reconcile_boot_change_and_dead_pid(self):
+        cleanup_calls = []
+        original_cleanup = backend.cleanup_system_proxy
+        original_pid = backend.pid_matches
+        backend.cleanup_system_proxy = lambda: cleanup_calls.append(True)
+        try:
+            backend.pid_matches = lambda pid: False
+            state = backend.default_state()
+            state.update({"running": True, "pid": 123, "mode": "proxy", "system_proxy_applied": True, "boot_id": "old-boot"})
+            backend.atomic_write(backend.STATE_FILE, json.dumps(state), 0o600)
+            reconciled = backend.reconcile_state()
+            self.assertFalse(reconciled["running"])
+            self.assertEqual(reconciled["error"], "")
+            self.assertFalse(reconciled["system_proxy_applied"])
+            self.assertTrue(cleanup_calls)
+
+            state = backend.default_state()
+            state.update({"running": True, "pid": 123, "mode": "proxy"})
+            backend.write_state(state)
+            reconciled = backend.reconcile_state()
+            self.assertEqual(reconciled["error"], "engine_exited")
+        finally:
+            backend.cleanup_system_proxy = original_cleanup
+            backend.pid_matches = original_pid
+
+    def test_system_proxy_commands_and_cleanup(self):
+        calls = []
+        original_run = backend.run_cmd
+        original_which = backend.which
+        backend.run_cmd = lambda args, timeout=8, env=None: (calls.append(list(args)), type("R", (), {"returncode": 0, "stdout": "ok", "stderr": ""})())[1]
+        backend.which = lambda name: "/usr/bin/" + name
+        try:
+            applied = backend.apply_system_proxy(2080)
+            self.assertTrue(applied)
+            self.assertTrue(backend.ENV_FILE.exists())
+            flat = [" ".join(call) for call in calls]
+            self.assertIn("gsettings set org.gnome.system.proxy mode manual", flat)
+            self.assertIn("gsettings set org.gnome.system.proxy.http port 2080", flat)
+            self.assertIn('hyprctl eval hl.env("http_proxy", "http://127.0.0.1:2080", true)', flat)
+            self.assertTrue(any("systemctl --user set-environment http_proxy=http://127.0.0.1:2080" in line for line in flat))
+            self.assertTrue(any("dbus-update-activation-environment --systemd http_proxy=http://127.0.0.1:2080" in line for line in flat))
+
+            calls.clear()
+            backend.cleanup_system_proxy()
+            self.assertFalse(backend.ENV_FILE.exists())
+            flat = [" ".join(call) for call in calls]
+            self.assertIn("gsettings set org.gnome.system.proxy mode none", flat)
+            self.assertIn('hyprctl eval hl.env("http_proxy", "", true)', flat)
+            self.assertTrue(any("systemctl --user unset-environment http_proxy" in line for line in flat))
+        finally:
+            backend.run_cmd = original_run
+            backend.which = original_which
+
+    def test_setup_cap_refuses_user_owned_binary(self):
+        original_find = backend.find_sing_box
+        original_engine = backend.engine_info
+        original_run = backend.run_cmd
+        calls = []
+        try:
+            backend.find_sing_box = lambda: str(SCRIPT)
+            backend.engine_info = lambda: {"installed": True, "path": str(SCRIPT), "version": "", "tun_capable": False}
+            backend.run_cmd = lambda args, timeout=8, env=None: calls.append(args)
+            result = backend.cmd_setup_cap()
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["error"], "setup_failed")
+            self.assertIn("not owned by root", result["detail"])
+            self.assertEqual(calls, [])
+        finally:
+            backend.find_sing_box = original_find
+            backend.engine_info = original_engine
+            backend.run_cmd = original_run
+
+    @unittest.skipIf(os.geteuid() == 0, "pkexec branch only applies to non-root")
+    def test_setup_cap_uses_fixed_pkexec_command(self):
+        candidate = Path("/usr/bin/true")
+        if not candidate.exists():
+            self.skipTest("/usr/bin/true missing")
+        stat_result = os.stat(candidate)
+        if stat_result.st_uid != 0 or (stat_result.st_mode & 0o022):
+            self.skipTest("/usr/bin/true is not root-owned")
+        original_find = backend.find_sing_box
+        original_engine = backend.engine_info
+        original_run = backend.run_cmd
+        original_which = backend.which
+        calls = []
+        state = {"calls": 0}
+
+        def fake_engine():
+            state["calls"] += 1
+            return {
+                "installed": True, "path": str(candidate), "version": "test",
+                "tun_capable": state["calls"] >= 2, "getcap": True, "setcap": True,
+            }
+
+        def fake_run(args, timeout=8, env=None):
+            calls.append((list(args), timeout))
+            state["calls"] += 1
+            return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+        try:
+            backend.find_sing_box = lambda: str(candidate)
+            backend.engine_info = fake_engine
+            backend.which = lambda name: "/usr/bin/" + name
+            backend.run_cmd = fake_run
+            result = backend.cmd_setup_cap()
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(calls[0][0][0:2], ["pkexec", "setcap"])
+            self.assertEqual(calls[0][0][2], "cap_net_admin+ep")
+            self.assertEqual(calls[0][0][3], os.path.realpath(candidate))
+        finally:
+            backend.find_sing_box = original_find
+            backend.engine_info = original_engine
+            backend.run_cmd = original_run
+            backend.which = original_which
+
+
+if __name__ == "__main__":
+    unittest.main()

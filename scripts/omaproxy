@@ -1,0 +1,1529 @@
+#!/usr/bin/env python3
+"""OmaProxy backend: profiles, sing-box config generation and process control.
+
+Everything the bar widget asks for goes through this script. It prints one JSON
+object on stdout for every command, so the QML side never parses prose.
+
+Only the Python standard library is used. External programs touched here:
+sing-box, gsettings, hyprctl, systemctl --user, dbus-update-activation-environment
+and getcap. No shell is ever invoked (no shell=True, no eval).
+"""
+
+import base64
+import fcntl
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
+
+HOME = Path(os.environ.get("HOME") or str(Path.home()))
+
+
+def _xdg(name, fallback):
+    value = os.environ.get(name)
+    return Path(value) if value else fallback
+
+
+CONFIG_DIR = (
+    Path(os.environ["OMAPROXY_CONFIG_DIR"])
+    if os.environ.get("OMAPROXY_CONFIG_DIR")
+    else _xdg("XDG_CONFIG_HOME", HOME / ".config") / "omarchy-omaproxy"
+)
+STATE_DIR = (
+    Path(os.environ["OMAPROXY_STATE_DIR"])
+    if os.environ.get("OMAPROXY_STATE_DIR")
+    else _xdg("XDG_STATE_HOME", HOME / ".local" / "state") / "omarchy-omaproxy"
+)
+CONFIG_FILE = CONFIG_DIR / "config.json"
+STATE_FILE = STATE_DIR / "state.json"
+SB_CONFIG = STATE_DIR / "sing-box.json"
+LOG_FILE = STATE_DIR / "sing-box.log"
+LOCK_FILE = STATE_DIR / "lock"
+ENV_FILE = _xdg("XDG_CONFIG_HOME", HOME / ".config") / "environment.d" / "90-omarchy-omaproxy.conf"
+
+PROTOCOLS = ("vless", "vmess", "trojan", "shadowsocks", "hysteria2")
+SS_METHODS = (
+    "aes-128-gcm",
+    "aes-192-gcm",
+    "aes-256-gcm",
+    "chacha20-ietf-poly1305",
+    "xchacha20-ietf-poly1305",
+    "2022-blake3-aes-128-gcm",
+    "2022-blake3-aes-256-gcm",
+    "2022-blake3-chacha20-poly1305",
+)
+VMESS_SECURITY = ("auto", "aes-128-gcm", "chacha20-poly1305", "none", "zero")
+FLOWS = ("", "xtls-rprx-vision", "xtls-rprx-vision-udp443")
+TRANSPORTS = ("tcp", "ws", "grpc", "http", "httpupgrade")
+FINGERPRINTS = ("chrome", "firefox", "edge", "safari", "360", "qq", "ios", "android", "random", "randomized")
+
+ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+HOST_RE = re.compile(r"^[A-Za-z0-9._:-]{1,253}$")
+LABEL_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+ALPN_RE = re.compile(r"^[A-Za-z0-9./_-]{1,32}$")
+TRANSPORT_HOST_RE = re.compile(r"^[A-Za-z0-9._:-]{0,253}$")
+SERVICE_RE = re.compile(r"^[A-Za-z0-9._/-]{0,128}$")
+REALITY_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+REALITY_SID_RE = re.compile(r"^[0-9a-f]{0,16}$")
+
+PROXY_VARS = (
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "no_proxy",
+    "NO_PROXY",
+)
+NO_PROXY_VALUE = "localhost,127.0.0.1,::1"
+TUN_EXCLUDE = [
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "127.0.0.0/8",
+    "fc00::/7",
+    "fe80::/10",
+    "::1/128",
+]
+
+
+# --------------------------------------------------------------------------
+# small utilities
+# --------------------------------------------------------------------------
+
+def default_config():
+    return {
+        "version": 1,
+        "profiles": [],
+        "settings": {
+            "mode": "tun",
+            "port": 2080,
+            "active_profile": "",
+            "auto_connect": False,
+        },
+    }
+
+
+def default_state():
+    return {
+        "running": False,
+        "mode": "",
+        "profile_id": "",
+        "port": 0,
+        "pid": 0,
+        "started_at": 0,
+        "error": "",
+        "error_detail": "",
+        "system_proxy_applied": False,
+        "boot_id": "",
+    }
+
+
+def current_boot_id():
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()[:64]
+    except OSError:
+        return ""
+
+
+def emit(payload):
+    try:
+        sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+    except BrokenPipeError:
+        pass
+
+
+def err(code, detail=""):
+    return {"ok": False, "error": code, "detail": str(detail)[:1000]}
+
+
+@contextmanager
+def locked():
+    STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(STATE_DIR, 0o700)
+    except OSError:
+        pass
+    fd = os.open(LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def atomic_write(path, text, mode=0o600):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def read_json(path, fallback):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, ValueError):
+        return fallback
+
+
+def run_cmd(args, timeout=8, env=None):
+    try:
+        return subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def which(name):
+    return shutil.which(name)
+
+
+def clean_text(value, maxlen, label, strip=True, allow_empty=True):
+    if value is None:
+        value = ""
+    if not isinstance(value, str):
+        value = str(value)
+    if strip:
+        value = value.strip()
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError(f"{label} contains control characters")
+    if len(value) > maxlen:
+        raise ValueError(f"{label} is too long (max {maxlen})")
+    if not allow_empty and value == "":
+        raise ValueError(f"{label} is required")
+    return value
+
+
+def parse_port(value, label="port"):
+    if isinstance(value, bool):
+        raise ValueError(f"invalid {label}")
+    try:
+        port = int(str(value).strip())
+    except (TypeError, ValueError):
+        raise ValueError(f"invalid {label}")
+    if port < 1 or port > 65535:
+        raise ValueError(f"{label} must be between 1 and 65535")
+    return port
+
+
+def parse_local_port(value):
+    port = parse_port(value, "port")
+    if port < 1024:
+        raise ValueError("port must be between 1024 and 65535")
+    return port
+
+
+def parse_json_object(raw, label="argument"):
+    try:
+        data = json.loads(raw) if raw else {}
+    except ValueError:
+        raise ValueError(f"{label} is not valid JSON")
+    if not isinstance(data, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    return data
+
+
+# --------------------------------------------------------------------------
+# config and profile validation
+# --------------------------------------------------------------------------
+
+def normalize_profile(data):
+    if not isinstance(data, dict):
+        raise ValueError("profile must be an object")
+    out = {}
+
+    pid = clean_text(data.get("id", ""), 64, "profile id")
+    if pid and not ID_RE.match(pid):
+        raise ValueError("invalid profile id")
+    out["id"] = pid
+
+    ptype = clean_text(data.get("type", ""), 16, "type").lower()
+    if ptype not in PROTOCOLS:
+        raise ValueError("unsupported protocol")
+    out["type"] = ptype
+
+    server = clean_text(data.get("server", ""), 253, "server", allow_empty=False)
+    if server.startswith("[") and server.endswith("]"):
+        server = server[1:-1]
+    if not HOST_RE.match(server):
+        raise ValueError("invalid server address")
+    out["server"] = server
+
+    out["server_port"] = parse_port(data.get("server_port", 0), "server port")
+
+    # ---- protocol fields
+    uuid = clean_text(data.get("uuid", ""), 128, "uuid")
+    password = clean_text(data.get("password", ""), 512, "password", strip=False)
+    method = clean_text(data.get("method", ""), 64, "method").lower()
+    security = clean_text(data.get("security", ""), 32, "security").lower()
+    flow = clean_text(data.get("flow", ""), 64, "flow")
+    alter_id = data.get("alter_id", 0)
+    if isinstance(alter_id, bool):
+        raise ValueError("invalid alter_id")
+    try:
+        alter_id = int(alter_id)
+    except (TypeError, ValueError):
+        raise ValueError("invalid alter_id")
+    if alter_id < 0 or alter_id > 65535:
+        raise ValueError("invalid alter_id")
+
+    if ptype in ("vless", "vmess"):
+        if not uuid or not LABEL_RE.match(uuid):
+            raise ValueError("invalid uuid")
+    else:
+        uuid = ""
+
+    if ptype == "vless":
+        if flow not in FLOWS:
+            raise ValueError("unsupported flow")
+        password, method, security, alter_id = "", "", "", 0
+    elif ptype == "vmess":
+        flow = ""
+        if not security:
+            security = "auto"
+        if security not in VMESS_SECURITY:
+            raise ValueError("unsupported vmess security")
+        password, method = "", ""
+    elif ptype == "trojan":
+        if not password:
+            raise ValueError("password is required")
+        flow, method, security, alter_id = "", "", "", 0
+    elif ptype == "shadowsocks":
+        if method not in SS_METHODS:
+            raise ValueError("unsupported shadowsocks method")
+        if not password:
+            raise ValueError("password is required")
+        flow, security, alter_id = "", "", 0
+    elif ptype == "hysteria2":
+        if not password:
+            raise ValueError("password is required")
+        flow, method, security, alter_id = "", "", "", 0
+
+    out.update({
+        "uuid": uuid,
+        "password": password,
+        "method": method,
+        "security": security,
+        "alter_id": alter_id,
+        "flow": flow,
+    })
+
+    # ---- TLS
+    tls_in = data.get("tls") if isinstance(data.get("tls"), dict) else {}
+    tls_enabled = bool(tls_in.get("enabled", False))
+    if ptype in ("trojan", "hysteria2"):
+        tls_enabled = True
+    elif ptype == "shadowsocks":
+        tls_enabled = False
+
+    sni = clean_text(tls_in.get("server_name", ""), 253, "sni").lower()
+    if sni and not HOST_RE.match(sni):
+        raise ValueError("invalid sni")
+    insecure = bool(tls_in.get("insecure", False))
+
+    raw_alpn = tls_in.get("alpn", [])
+    if isinstance(raw_alpn, str):
+        raw_alpn = [part.strip() for part in raw_alpn.split(",") if part.strip()]
+    alpn = []
+    if isinstance(raw_alpn, list):
+        for item in raw_alpn[:4]:
+            item = clean_text(item, 32, "alpn")
+            if not item:
+                continue
+            if not ALPN_RE.match(item):
+                raise ValueError("invalid alpn value")
+            alpn.append(item)
+
+    fingerprint = clean_text(tls_in.get("fingerprint", ""), 24, "fingerprint").lower()
+    if fingerprint and fingerprint not in FINGERPRINTS:
+        raise ValueError("invalid fingerprint")
+
+    reality_in = tls_in.get("reality") if isinstance(tls_in.get("reality"), dict) else {}
+    reality_enabled = bool(reality_in.get("enabled", False))
+    public_key = clean_text(reality_in.get("public_key", ""), 64, "public key")
+    short_id = clean_text(reality_in.get("short_id", ""), 16, "short id").lower()
+    if public_key and not REALITY_KEY_RE.match(public_key):
+        raise ValueError("invalid reality public key")
+    if short_id and not REALITY_SID_RE.match(short_id):
+        raise ValueError("invalid reality short id")
+    if reality_enabled:
+        if ptype not in ("vless", "trojan"):
+            raise ValueError("reality is only supported for vless and trojan")
+        if not public_key:
+            raise ValueError("reality public key is required")
+        if not sni:
+            raise ValueError("reality requires an sni")
+        tls_enabled = True
+        if not fingerprint:
+            fingerprint = "chrome"
+
+    if not tls_enabled and ptype in ("trojan", "hysteria2"):
+        tls_enabled = True
+
+    out["tls"] = {
+        "enabled": tls_enabled,
+        "server_name": sni,
+        "insecure": insecure,
+        "alpn": alpn,
+        "fingerprint": fingerprint,
+        "reality": {
+            "enabled": reality_enabled,
+            "public_key": public_key,
+            "short_id": short_id,
+        },
+    }
+
+    # ---- transport
+    tr_in = data.get("transport") if isinstance(data.get("transport"), dict) else {}
+    ttype = clean_text(tr_in.get("type", "tcp") or "tcp", 16, "transport").lower()
+    if ttype == "h2":
+        ttype = "http"
+    if ptype in ("shadowsocks", "hysteria2"):
+        ttype = "tcp"
+    if ttype not in TRANSPORTS:
+        raise ValueError("unsupported transport")
+
+    path = clean_text(tr_in.get("path", ""), 512, "path", strip=False)
+    host = clean_text(tr_in.get("host", ""), 253, "transport host")
+    service_name = clean_text(tr_in.get("service_name", ""), 128, "service name")
+
+    if ttype in ("ws", "http", "httpupgrade"):
+        if not path:
+            path = "/"
+        if not path.startswith("/"):
+            path = "/" + path
+        if any(ch in path for ch in ('"', "'", "\\", " ", "\t")):
+            raise ValueError("invalid path")
+    elif ttype == "grpc":
+        path, host = "", ""
+        if service_name and not SERVICE_RE.match(service_name):
+            raise ValueError("invalid service name")
+    else:
+        path, host, service_name = "", "", ""
+    if host and not TRANSPORT_HOST_RE.match(host):
+        raise ValueError("invalid transport host")
+
+    out["transport"] = {
+        "type": ttype,
+        "path": path,
+        "host": host,
+        "service_name": service_name,
+    }
+
+    if flow:
+        if ttype != "tcp":
+            raise ValueError("flow requires the tcp transport")
+        if not tls_enabled:
+            raise ValueError("flow requires tls or reality")
+
+    name = clean_text(data.get("name", ""), 80, "name")
+    if not name:
+        name = f"{server}:{out['server_port']}"
+    out["name"] = name
+    return out
+
+
+def load_config():
+    raw = read_json(CONFIG_FILE, None)
+    cfg = default_config()
+    if not isinstance(raw, dict):
+        return cfg
+    profiles = raw.get("profiles")
+    if isinstance(profiles, list):
+        seen = set()
+        for item in profiles[:100]:
+            try:
+                prof = normalize_profile(item)
+            except ValueError:
+                continue
+            if not prof["id"] or prof["id"] in seen:
+                continue
+            seen.add(prof["id"])
+            cfg["profiles"].append(prof)
+    settings = raw.get("settings")
+    if isinstance(settings, dict):
+        mode = settings.get("mode")
+        if mode in ("tun", "proxy"):
+            cfg["settings"]["mode"] = mode
+        try:
+            cfg["settings"]["port"] = parse_local_port(settings.get("port", 2080))
+        except ValueError:
+            pass
+        active = settings.get("active_profile")
+        if isinstance(active, str) and (active == "" or ID_RE.match(active)):
+            cfg["settings"]["active_profile"] = active
+        auto = settings.get("auto_connect")
+        if isinstance(auto, bool):
+            cfg["settings"]["auto_connect"] = auto
+    return cfg
+
+
+def save_config(cfg):
+    atomic_write(CONFIG_FILE, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", 0o600)
+
+
+def read_state():
+    raw = read_json(STATE_FILE, {})
+    state = default_state()
+    if not isinstance(raw, dict):
+        return state
+    for key, fallback in state.items():
+        if key not in raw:
+            continue
+        value = raw[key]
+        if isinstance(fallback, bool):
+            state[key] = bool(value)
+        elif isinstance(fallback, int) and not isinstance(fallback, bool):
+            try:
+                state[key] = int(value) if not isinstance(value, bool) else fallback
+            except (TypeError, ValueError):
+                state[key] = fallback
+        elif isinstance(fallback, float):
+            try:
+                state[key] = float(value)
+            except (TypeError, ValueError):
+                state[key] = fallback
+        elif isinstance(fallback, str):
+            state[key] = value if isinstance(value, str) else fallback
+    # runtime fields are bounded
+    state["mode"] = state["mode"] if state["mode"] in ("tun", "proxy") else ""
+    state["profile_id"] = state["profile_id"][:64]
+    state["error"] = state["error"][:64]
+    state["error_detail"] = state["error_detail"][:2000]
+    if state["port"] < 0 or state["port"] > 65535:
+        state["port"] = 0
+    if state["pid"] < 0:
+        state["pid"] = 0
+    return state
+
+
+def write_state(state):
+    state["boot_id"] = current_boot_id()
+    atomic_write(STATE_FILE, json.dumps(state, ensure_ascii=False, indent=2) + "\n", 0o600)
+
+
+# --------------------------------------------------------------------------
+# share link parsing
+# --------------------------------------------------------------------------
+
+def b64_text(value):
+    text = re.sub(r"\s+", "", value or "").strip("=")
+    if not text or not re.match(r"^[A-Za-z0-9+/_-]+$", text):
+        return None
+    text = text.replace("-", "+").replace("_", "/")
+    text += "=" * ((4 - len(text) % 4) % 4)
+    try:
+        return base64.b64decode(text, validate=True).decode("utf-8")
+    except Exception:
+        return None
+
+
+def link_transport(params_type, host, path, service_name):
+    ttype = (params_type or "tcp").lower()
+    if ttype in ("websocket",):
+        ttype = "ws"
+    if ttype == "h2":
+        ttype = "http"
+    if ttype in ("kcp", "quic", "xhttp", "splithttp", "http2"):
+        raise ValueError(f"unsupported transport: {ttype}")
+    if ttype not in TRANSPORTS:
+        raise ValueError(f"unsupported transport: {ttype}")
+    return {"type": ttype, "path": path or "", "host": host or "", "service_name": service_name or ""}
+
+
+def host_port_from_text(value):
+    try:
+        parsed = urlsplit("//" + value)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        raise ValueError("invalid server address in link")
+    if not host or port is None:
+        raise ValueError("missing server or port in link")
+    return host, port
+
+
+def parse_link(uri):
+    uri = (uri or "").strip()
+    if not uri:
+        raise ValueError("empty link")
+    if len(uri) > 8192:
+        raise ValueError("link is too long")
+    if any(ch in uri for ch in ("\n", "\r", "\x00")):
+        raise ValueError("link must be a single line")
+    scheme, sep, rest = uri.partition("://")
+    if not sep:
+        raise ValueError("not a share link")
+    scheme = scheme.lower()
+
+    if scheme == "vmess":
+        payload = rest.split("#", 1)[0]
+        decoded = b64_text(payload)
+        if decoded is None:
+            raise ValueError("vmess link is not valid base64")
+        try:
+            data = json.loads(decoded)
+        except ValueError:
+            raise ValueError("vmess link does not contain JSON")
+        if not isinstance(data, dict):
+            raise ValueError("vmess link is not a JSON object")
+
+        net = str(data.get("net", "tcp") or "tcp").lower()
+        if net == "tcp":
+            transport = {"type": "tcp", "path": "", "host": "", "service_name": ""}
+        elif net in ("ws", "websocket"):
+            transport = {"type": "ws", "path": str(data.get("path", "") or ""), "host": str(data.get("host", "") or ""), "service_name": ""}
+        elif net == "grpc":
+            transport = {"type": "grpc", "path": "", "host": "", "service_name": str(data.get("path", "") or "")}
+        elif net == "h2":
+            transport = {"type": "http", "path": str(data.get("path", "") or ""), "host": str(data.get("host", "") or ""), "service_name": ""}
+        elif net in ("http", "httpupgrade"):
+            transport = {"type": net, "path": str(data.get("path", "") or ""), "host": str(data.get("host", "") or ""), "service_name": ""}
+        else:
+            raise ValueError(f"unsupported vmess transport: {net}")
+
+        tls_flag = str(data.get("tls", "") or "").lower()
+        tls_enabled = tls_flag in ("tls", "reality", "1", "true")
+        host = str(data.get("host", "") or "")
+        sni = str(data.get("sni", "") or "")
+        if not sni and tls_enabled and host:
+            sni = host
+        alpn_raw = str(data.get("alpn", "") or "")
+        return {
+            "type": "vmess",
+            "name": str(data.get("ps", "") or ""),
+            "server": str(data.get("add", "") or ""),
+            "server_port": parse_port(str(data.get("port", "0") or "0").strip(), "port"),
+            "uuid": str(data.get("id", "") or ""),
+            "security": str(data.get("scy", "") or data.get("security", "") or "auto"),
+            "alter_id": str(data.get("aid", "0") or "0").strip(),
+            "tls": {
+                "enabled": tls_enabled,
+                "server_name": sni,
+                "insecure": str(data.get("allowInsecure", "") or data.get("insecure", "")).lower() in ("1", "true", "yes"),
+                "alpn": [part.strip() for part in alpn_raw.split(",") if part.strip()],
+                "fingerprint": str(data.get("fp", "") or ""),
+                "reality": {"enabled": False, "public_key": "", "short_id": ""},
+            },
+            "transport": transport,
+        }
+
+    if scheme == "ss":
+        body = rest
+        name = ""
+        if "#" in body:
+            body, fragment = body.split("#", 1)
+            name = unquote(fragment)
+        query = ""
+        if "?" in body:
+            body, query = body.split("?", 1)
+        params = parse_qs(query)
+        if params.get("plugin"):
+            raise ValueError("shadowsocks plugins are not supported")
+        if "@" in body:
+            userinfo, hostport = body.rsplit("@", 1)
+            decoded = b64_text(userinfo)
+            if decoded and ":" in decoded:
+                creds = decoded
+            else:
+                creds = unquote(userinfo)
+            if ":" not in creds:
+                raise ValueError("invalid shadowsocks credentials")
+            method, password = creds.split(":", 1)
+        else:
+            decoded = b64_text(body)
+            if not decoded or "@" not in decoded or ":" not in decoded:
+                raise ValueError("invalid shadowsocks link")
+            creds, hostport = decoded.rsplit("@", 1)
+            method, password = creds.split(":", 1)
+        host, port = host_port_from_text(hostport)
+        return {
+            "type": "shadowsocks",
+            "name": name,
+            "server": host,
+            "server_port": port,
+            "method": method,
+            "password": password,
+        }
+
+    try:
+        parts = urlsplit(uri)
+    except ValueError:
+        raise ValueError("invalid link")
+    hostname = parts.hostname
+    if not hostname:
+        raise ValueError("missing server in link")
+    try:
+        port = parts.port
+    except ValueError:
+        raise ValueError("invalid port in link")
+    params = parse_qs(parts.query, keep_blank_values=True)
+
+    def q(key, default=""):
+        values = params.get(key)
+        return values[0] if values else default
+
+    def q_bool(key):
+        return q(key, "").lower() in ("1", "true", "yes")
+
+    name = unquote(parts.fragment or "")
+
+    if scheme == "vless":
+        if port is None:
+            port = 443
+        security = q("security", "none").lower()
+        tls_enabled = security in ("tls", "reality")
+        transport = link_transport(q("type", "tcp"), q("host", ""), q("path", ""), q("serviceName", ""))
+        return {
+            "type": "vless",
+            "name": name,
+            "server": hostname,
+            "server_port": port,
+            "uuid": unquote(parts.username or ""),
+            "flow": q("flow", ""),
+            "tls": {
+                "enabled": tls_enabled,
+                "server_name": q("sni", ""),
+                "insecure": q_bool("allowInsecure") or q_bool("insecure"),
+                "alpn": [part.strip() for part in q("alpn", "").split(",") if part.strip()],
+                "fingerprint": q("fp", ""),
+                "reality": {
+                    "enabled": security == "reality",
+                    "public_key": q("pbk", ""),
+                    "short_id": q("sid", ""),
+                },
+            },
+            "transport": transport,
+        }
+
+    if scheme == "trojan":
+        if port is None:
+            port = 443
+        security = q("security", "tls").lower()
+        tls_enabled = security != "none"
+        transport = link_transport(q("type", "tcp"), q("host", ""), q("path", ""), q("serviceName", ""))
+        return {
+            "type": "trojan",
+            "name": name,
+            "server": hostname,
+            "server_port": port,
+            "password": unquote(parts.username or ""),
+            "tls": {
+                "enabled": tls_enabled,
+                "server_name": q("sni", ""),
+                "insecure": q_bool("allowInsecure") or q_bool("insecure"),
+                "alpn": [part.strip() for part in q("alpn", "").split(",") if part.strip()],
+                "fingerprint": q("fp", ""),
+                "reality": {
+                    "enabled": security == "reality",
+                    "public_key": q("pbk", ""),
+                    "short_id": q("sid", ""),
+                },
+            },
+            "transport": transport,
+        }
+
+    if scheme in ("hysteria2", "hy2"):
+        if port is None:
+            port = 443
+        if q("obfs", ""):
+            raise ValueError("hysteria2 obfs is not supported")
+        password = unquote(parts.username or "")
+        if parts.password:
+            password += ":" + unquote(parts.password)
+        return {
+            "type": "hysteria2",
+            "name": name,
+            "server": hostname,
+            "server_port": port,
+            "password": password,
+            "tls": {
+                "enabled": True,
+                "server_name": q("sni", ""),
+                "insecure": q_bool("insecure") or q_bool("allowInsecure"),
+                "alpn": [part.strip() for part in q("alpn", "").split(",") if part.strip()],
+                "fingerprint": "",
+                "reality": {"enabled": False, "public_key": "", "short_id": ""},
+            },
+            "transport": {"type": "tcp", "path": "", "host": "", "service_name": ""},
+        }
+
+    raise ValueError(f"unsupported link type: {scheme}")
+
+
+# --------------------------------------------------------------------------
+# sing-box config generation
+# --------------------------------------------------------------------------
+
+def build_outbound(profile):
+    ptype = profile["type"]
+    outbound = {
+        "type": ptype,
+        "tag": "proxy",
+        "server": profile["server"],
+        "server_port": profile["server_port"],
+    }
+    if ptype == "vless":
+        outbound["uuid"] = profile["uuid"]
+        if profile["flow"]:
+            outbound["flow"] = profile["flow"]
+    elif ptype == "vmess":
+        outbound["uuid"] = profile["uuid"]
+        outbound["security"] = profile["security"] or "auto"
+        outbound["alter_id"] = profile["alter_id"]
+    elif ptype in ("trojan", "shadowsocks", "hysteria2"):
+        outbound["password"] = profile["password"]
+        if ptype == "shadowsocks":
+            outbound["method"] = profile["method"]
+
+    tls = profile["tls"]
+    if tls["enabled"]:
+        tls_obj = {"enabled": True}
+        if tls["server_name"]:
+            tls_obj["server_name"] = tls["server_name"]
+        if tls["insecure"]:
+            tls_obj["insecure"] = True
+        if tls["alpn"]:
+            tls_obj["alpn"] = list(tls["alpn"])
+        if tls["fingerprint"]:
+            tls_obj["utls"] = {"enabled": True, "fingerprint": tls["fingerprint"]}
+        if tls["reality"]["enabled"]:
+            tls_obj["reality"] = {
+                "enabled": True,
+                "public_key": tls["reality"]["public_key"],
+                "short_id": tls["reality"]["short_id"],
+            }
+        outbound["tls"] = tls_obj
+
+    tr = profile["transport"]
+    if tr["type"] == "ws":
+        transport = {"type": "ws", "path": tr["path"] or "/"}
+        if tr["host"]:
+            transport["headers"] = {"Host": tr["host"]}
+        outbound["transport"] = transport
+    elif tr["type"] == "grpc":
+        outbound["transport"] = {"type": "grpc", "service_name": tr["service_name"]}
+    elif tr["type"] == "http":
+        transport = {"type": "http", "path": tr["path"] or "/"}
+        if tr["host"]:
+            transport["host"] = [tr["host"]]
+        outbound["transport"] = transport
+    elif tr["type"] == "httpupgrade":
+        transport = {"type": "httpupgrade", "path": tr["path"] or "/"}
+        if tr["host"]:
+            transport["host"] = tr["host"]
+        outbound["transport"] = transport
+    return outbound
+
+
+def build_singbox_config(profile, mode, port):
+    dns_servers = [{"tag": "dns-local", "type": "udp", "server": "1.1.1.1"}]
+    rules = [{"action": "sniff"}]
+    inbounds = []
+
+    if mode == "tun":
+        dns_servers.append({"tag": "dns-proxy", "type": "https", "server": "1.1.1.1", "detour": "proxy"})
+        rules.append({"protocol": "dns", "action": "hijack-dns"})
+        inbounds.append({
+            "type": "tun",
+            "tag": "tun-in",
+            "interface_name": "omaproxy0",
+            "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+            "mtu": 9000,
+            "auto_route": True,
+            "strict_route": True,
+            "stack": "system",
+            "route_exclude_address": list(TUN_EXCLUDE),
+        })
+
+    rules.append({"ip_is_private": True, "outbound": "direct"})
+    inbounds.append({
+        "type": "mixed",
+        "tag": "mixed-in",
+        "listen": "127.0.0.1",
+        "listen_port": port,
+    })
+
+    return {
+        "log": {"level": "warn", "timestamp": True},
+        "dns": {
+            "servers": dns_servers,
+            "final": "dns-proxy" if mode == "tun" else "dns-local",
+            "strategy": "prefer_ipv4",
+        },
+        "inbounds": inbounds,
+        "outbounds": [build_outbound(profile), {"type": "direct", "tag": "direct"}],
+        "route": {
+            "rules": rules,
+            "final": "proxy",
+            "auto_detect_interface": True,
+            "default_domain_resolver": "dns-local",
+        },
+    }
+
+
+# --------------------------------------------------------------------------
+# sing-box process and system proxy plumbing
+# --------------------------------------------------------------------------
+
+def find_sing_box():
+    override = os.environ.get("OMAPROXY_SING_BOX", "").strip()
+    if override:
+        return override if os.path.isfile(override) and os.access(override, os.X_OK) else ""
+    found = shutil.which("sing-box")
+    if found:
+        return found
+    if os.path.isfile("/usr/bin/sing-box") and os.access("/usr/bin/sing-box", os.X_OK):
+        return "/usr/bin/sing-box"
+    return ""
+
+
+def engine_info():
+    binary = find_sing_box()
+    info = {
+        "installed": bool(binary),
+        "path": binary,
+        "version": "",
+        "tun_capable": False,
+        "getcap": bool(which("getcap")),
+        "setcap": bool(which("setcap")),
+    }
+    if not binary:
+        return info
+    result = run_cmd([binary, "version"], timeout=4)
+    if result is not None and result.returncode == 0:
+        first = (result.stdout or "").splitlines()
+        if first:
+            info["version"] = first[0].strip()[:60]
+    if info["getcap"]:
+        result = run_cmd(["getcap", binary], timeout=4)
+        if result is not None and result.returncode == 0:
+            info["tun_capable"] = "cap_net_admin" in (result.stdout or "")
+    return info
+
+
+def pid_matches(pid):
+    if not isinstance(pid, int) or pid <= 1:
+        return False
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    try:
+        state = stat.rsplit(")", 1)[1].split()[0]
+    except (IndexError, ValueError):
+        return False
+    if state == "Z":
+        return False
+    args = [arg.decode("utf-8", "replace") for arg in raw.split(b"\x00") if arg]
+    if not args:
+        return False
+    if not os.path.basename(args[0]).startswith("sing-box"):
+        return False
+    return str(SB_CONFIG) in args
+
+
+def stop_process(state=None):
+    if state is None:
+        state = read_state()
+    pid = state.get("pid", 0)
+    if pid_matches(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        deadline = time.time() + 2.5
+        while time.time() < deadline and pid_matches(pid):
+            time.sleep(0.05)
+        if pid_matches(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+            deadline = time.time() + 1.0
+            while time.time() < deadline and pid_matches(pid):
+                time.sleep(0.05)
+
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def clean_log_text(text):
+    text = ANSI_RE.sub("", text)
+    return "".join(ch for ch in text if ch == "\n" or ch == "\t" or ord(ch) >= 32).strip()
+
+
+def read_log_tail(max_lines=12):
+    try:
+        text = LOG_FILE.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    text = clean_log_text(text)
+    lines = [line.strip()[:300] for line in text.splitlines() if line.strip()]
+    return "\n".join(lines[-max_lines:])[:2000]
+
+
+def last_log_line():
+    tail = read_log_tail(3)
+    lines = [line for line in tail.splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
+def remove_sb_config():
+    try:
+        SB_CONFIG.unlink()
+    except OSError:
+        pass
+
+
+def proxy_values(port):
+    url = f"http://127.0.0.1:{port}"
+    values = {}
+    for key in PROXY_VARS:
+        if key in ("no_proxy", "NO_PROXY"):
+            values[key] = NO_PROXY_VALUE
+        else:
+            values[key] = url
+    return values
+
+
+def hypr_set_env(name, value):
+    if not which("hyprctl"):
+        return False
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    result = run_cmd(["hyprctl", "eval", f'hl.env("{name}", "{escaped}", true)'], timeout=4)
+    if result is not None and result.returncode == 0 and (result.stdout or "").strip().lower().startswith("ok"):
+        return True
+    result = run_cmd(["hyprctl", "setenv", name, value], timeout=4)
+    if result is None or result.returncode != 0:
+        return False
+    combined = ((result.stdout or "") + (result.stderr or "")).lower()
+    return "unknown" not in combined and "error" not in combined
+
+
+def system_env_set(values):
+    pairs = [f"{key}={value}" for key, value in values.items()]
+    if which("systemctl"):
+        run_cmd(["systemctl", "--user", "set-environment"] + pairs, timeout=6)
+    if which("dbus-update-activation-environment"):
+        run_cmd(["dbus-update-activation-environment", "--systemd"] + pairs, timeout=6)
+
+
+def system_env_unset(names):
+    for name in names:
+        hypr_set_env(name, "")
+    if which("systemctl"):
+        run_cmd(["systemctl", "--user", "unset-environment"] + list(names), timeout=6)
+    if which("dbus-update-activation-environment"):
+        run_cmd(["dbus-update-activation-environment", "--systemd"] + [f"{name}=" for name in names], timeout=6)
+
+
+def apply_system_proxy(port):
+    values = proxy_values(port)
+    applied = False
+    if which("gsettings"):
+        run_cmd(["gsettings", "set", "org.gnome.system.proxy", "mode", "manual"], timeout=4)
+        for scheme in ("http", "https", "socks", "ftp"):
+            run_cmd(["gsettings", "set", f"org.gnome.system.proxy.{scheme}", "host", "127.0.0.1"], timeout=4)
+            run_cmd(["gsettings", "set", f"org.gnome.system.proxy.{scheme}", "port", str(port)], timeout=4)
+        run_cmd(["gsettings", "set", "org.gnome.system.proxy", "ignore-hosts", "['localhost', '127.0.0.0/8', '::1']"], timeout=4)
+        applied = True
+    hypr_results = [hypr_set_env(key, value) for key, value in values.items()]
+    system_env_set(values)
+    if any(hypr_results) or which("systemctl") or which("dbus-update-activation-environment"):
+        applied = True
+    try:
+        lines = [f"{key}={value}" for key, value in values.items()]
+        atomic_write(ENV_FILE, "\n".join(lines) + "\n", 0o644)
+        applied = True
+    except OSError:
+        pass
+    return applied
+
+
+def cleanup_system_proxy():
+    if which("gsettings"):
+        for scheme in ("http", "https", "socks", "ftp"):
+            run_cmd(["gsettings", "reset", f"org.gnome.system.proxy.{scheme}", "host"], timeout=4)
+            run_cmd(["gsettings", "reset", f"org.gnome.system.proxy.{scheme}", "port"], timeout=4)
+        run_cmd(["gsettings", "set", "org.gnome.system.proxy", "mode", "none"], timeout=4)
+        run_cmd(["gsettings", "reset", "org.gnome.system.proxy", "ignore-hosts"], timeout=4)
+        run_cmd(["gsettings", "reset", "org.gnome.system.proxy", "use-same-proxy"], timeout=4)
+    system_env_unset(PROXY_VARS)
+    try:
+        if ENV_FILE.exists() or ENV_FILE.is_symlink():
+            ENV_FILE.unlink()
+    except OSError:
+        pass
+
+
+def reconcile_state():
+    state = read_state()
+    changed = False
+    boot = current_boot_id()
+    rebooted = bool(state.get("boot_id")) and bool(boot) and state["boot_id"] != boot
+    if state["running"] and (rebooted or not pid_matches(state["pid"])):
+        state["running"] = False
+        state["pid"] = 0
+        if not rebooted and not state["error"]:
+            tail = last_log_line()
+            state["error"] = "engine_exited"
+            state["error_detail"] = tail[:2000]
+        if state["system_proxy_applied"]:
+            cleanup_system_proxy()
+            state["system_proxy_applied"] = False
+        changed = True
+    elif not state["running"] and state["pid"] and not pid_matches(state["pid"]):
+        state["pid"] = 0
+        changed = True
+    if not state["running"] and state["system_proxy_applied"]:
+        cleanup_system_proxy()
+        state["system_proxy_applied"] = False
+        changed = True
+    if changed:
+        write_state(state)
+    return state
+
+
+def build_status(extra=None):
+    cfg = load_config()
+    state = reconcile_state()
+    payload = {
+        "ok": True,
+        "config": cfg,
+        "runtime": {
+            "running": state["running"],
+            "mode": state["mode"],
+            "profile_id": state["profile_id"],
+            "port": state["port"],
+            "pid": state["pid"],
+            "started_at": state["started_at"],
+            "error": state["error"],
+            "error_detail": state["error_detail"],
+            "system_proxy_applied": state["system_proxy_applied"],
+        },
+        "engine": engine_info(),
+    }
+    if state["error"]:
+        payload["log_tail"] = read_log_tail(12)
+    if extra:
+        payload.update(extra)
+    return payload
+
+
+# --------------------------------------------------------------------------
+# commands
+# --------------------------------------------------------------------------
+
+def new_profile_id(cfg):
+    used = {profile["id"] for profile in cfg["profiles"]}
+    for _ in range(20):
+        candidate = "p-" + secrets.token_hex(5)
+        if candidate not in used:
+            return candidate
+    raise ValueError("could not allocate a profile id")
+
+
+def cmd_up(overrides_arg):
+    cfg = load_config()
+    try:
+        overrides = parse_json_object(overrides_arg)
+    except ValueError as exc:
+        return err("invalid_input", str(exc))
+
+    try:
+        settings = cfg["settings"]
+        if "profile_id" in overrides:
+            value = overrides["profile_id"]
+            if not isinstance(value, str) or (value and not ID_RE.match(value)):
+                raise ValueError("invalid profile id")
+            settings["active_profile"] = value
+        if "mode" in overrides:
+            value = overrides["mode"]
+            if value not in ("tun", "proxy"):
+                raise ValueError("invalid mode")
+            settings["mode"] = value
+        if "port" in overrides:
+            settings["port"] = parse_local_port(overrides["port"])
+        if "auto_connect" in overrides:
+            value = overrides["auto_connect"]
+            if not isinstance(value, bool):
+                raise ValueError("invalid auto_connect")
+            settings["auto_connect"] = value
+    except ValueError as exc:
+        return err("invalid_input", str(exc))
+
+    profile = next((item for item in cfg["profiles"] if item["id"] == settings["active_profile"]), None)
+    if profile is None:
+        return err("profile_missing", "select a server profile first")
+
+    save_config(cfg)
+
+    state = reconcile_state()
+    same = (
+        state["running"]
+        and state["profile_id"] == profile["id"]
+        and state["mode"] == settings["mode"]
+        and state["port"] == settings["port"]
+    )
+    if same:
+        state["error"] = ""
+        state["error_detail"] = ""
+        write_state(state)
+        return build_status()
+
+    # switching: stop the old engine and release anything it changed first
+    stop_process(state)
+    if state.get("system_proxy_applied"):
+        cleanup_system_proxy()
+
+    def fail(code, detail=""):
+        failed = default_state()
+        failed["error"] = code
+        failed["error_detail"] = clean_log_text(str(detail))[:2000]
+        write_state(failed)
+        remove_sb_config()
+        return build_status()
+
+    engine = engine_info()
+    if not engine["installed"]:
+        return fail("engine_missing", "sing-box is not installed")
+    if settings["mode"] == "tun" and not engine["tun_capable"]:
+        return fail("tun_cap_missing", f"CAP_NET_ADMIN is not set on {engine['path']}")
+
+    sb_cfg = build_singbox_config(profile, settings["mode"], settings["port"])
+    try:
+        atomic_write(SB_CONFIG, json.dumps(sb_cfg, ensure_ascii=False, indent=2) + "\n", 0o600)
+    except OSError as exc:
+        return fail("write_failed", str(exc))
+
+    check = run_cmd([engine["path"], "check", "-c", str(SB_CONFIG)], timeout=15)
+    if check is None or check.returncode != 0:
+        detail = ""
+        if check is not None:
+            detail = ((check.stderr or "") + "\n" + (check.stdout or "")).strip()
+        return fail("singbox_check_failed", detail or "sing-box check failed")
+
+    try:
+        log_fd = os.open(LOG_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.fchmod(log_fd, 0o600)
+        except OSError:
+            pass
+        log_handle = os.fdopen(log_fd, "wb")
+    except OSError as exc:
+        return fail("write_failed", str(exc))
+    try:
+        proc = subprocess.Popen(
+            [engine["path"], "run", "-c", str(SB_CONFIG)],
+            stdin=subprocess.DEVNULL,
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            close_fds=True,
+            cwd=str(STATE_DIR),
+        )
+    except OSError as exc:
+        log_handle.close()
+        return fail("start_failed", str(exc))
+    log_handle.close()
+
+    deadline = time.time() + 1.2
+    while time.time() < deadline:
+        code = proc.poll()
+        if code is not None:
+            detail = read_log_tail(12)
+            return fail("start_failed", detail or f"sing-box exited with status {code}")
+        time.sleep(0.05)
+
+    fresh = default_state()
+    fresh.update({
+        "running": True,
+        "mode": settings["mode"],
+        "profile_id": profile["id"],
+        "port": settings["port"],
+        "pid": proc.pid,
+        "started_at": time.time(),
+    })
+    if settings["mode"] == "proxy":
+        fresh["system_proxy_applied"] = bool(apply_system_proxy(settings["port"]))
+    write_state(fresh)
+    return build_status()
+
+
+def cmd_down():
+    state = read_state()
+    stop_process(state)
+    if state.get("system_proxy_applied"):
+        cleanup_system_proxy()
+    write_state(default_state())
+    remove_sb_config()
+    return build_status()
+
+
+def cmd_resume():
+    cfg = load_config()
+    if not cfg["settings"]["auto_connect"] or not cfg["settings"]["active_profile"]:
+        return build_status()
+    state = reconcile_state()
+    if state["running"] and state["profile_id"] == cfg["settings"]["active_profile"]:
+        return build_status()
+    return cmd_up("")
+
+
+def cmd_add_link(uri):
+    cfg = load_config()
+    try:
+        raw = parse_link(uri)
+        profile = normalize_profile(raw)
+    except ValueError as exc:
+        return err("invalid_link", str(exc))
+    profile["id"] = new_profile_id(cfg)
+    cfg["profiles"].append(profile)
+    if not cfg["settings"]["active_profile"]:
+        cfg["settings"]["active_profile"] = profile["id"]
+    save_config(cfg)
+    return build_status({"added_id": profile["id"]})
+
+
+def cmd_save_profile(raw):
+    try:
+        data = parse_json_object(raw, "profile")
+        profile = normalize_profile(data)
+    except ValueError as exc:
+        return err("invalid_profile", str(exc))
+    cfg = load_config()
+    existing = next((index for index, item in enumerate(cfg["profiles"]) if item["id"] == profile["id"]), None)
+    if profile["id"] and existing is not None:
+        cfg["profiles"][existing] = profile
+    else:
+        profile["id"] = new_profile_id(cfg)
+        cfg["profiles"].append(profile)
+    if not cfg["settings"]["active_profile"]:
+        cfg["settings"]["active_profile"] = profile["id"]
+    save_config(cfg)
+    return build_status({"saved_id": profile["id"]})
+
+
+def cmd_delete_profile(profile_id):
+    cfg = load_config()
+    target = next((item for item in cfg["profiles"] if item["id"] == profile_id), None)
+    if target is None:
+        return err("not_found", "profile not found")
+    state = read_state()
+    if state["running"] and state["profile_id"] == profile_id:
+        stop_process(state)
+        if state.get("system_proxy_applied"):
+            cleanup_system_proxy()
+        write_state(default_state())
+        remove_sb_config()
+    cfg["profiles"] = [item for item in cfg["profiles"] if item["id"] != profile_id]
+    if cfg["settings"]["active_profile"] == profile_id:
+        cfg["settings"]["active_profile"] = ""
+    save_config(cfg)
+    return build_status()
+
+
+def clear_error_if_idle():
+    state = read_state()
+    if not state["running"] and (state["error"] or state["error_detail"]):
+        state["error"] = ""
+        state["error_detail"] = ""
+        write_state(state)
+
+
+def cmd_settings(raw):
+    try:
+        data = parse_json_object(raw, "settings")
+    except ValueError as exc:
+        return err("invalid_input", str(exc))
+    cfg = load_config()
+    try:
+        if "mode" in data:
+            if data["mode"] not in ("tun", "proxy"):
+                raise ValueError("invalid mode")
+            cfg["settings"]["mode"] = data["mode"]
+        if "port" in data:
+            cfg["settings"]["port"] = parse_local_port(data["port"])
+        if "auto_connect" in data:
+            if not isinstance(data["auto_connect"], bool):
+                raise ValueError("invalid auto_connect")
+            cfg["settings"]["auto_connect"] = data["auto_connect"]
+        if "active_profile" in data or "profile_id" in data:
+            value = data.get("active_profile", data.get("profile_id"))
+            if not isinstance(value, str) or (value and not ID_RE.match(value)):
+                raise ValueError("invalid profile id")
+            if value and not any(item["id"] == value for item in cfg["profiles"]):
+                return err("not_found", "profile not found")
+            cfg["settings"]["active_profile"] = value
+    except ValueError as exc:
+        return err("invalid_input", str(exc))
+    save_config(cfg)
+    clear_error_if_idle()
+    return build_status()
+
+
+def cmd_setup_cap():
+    binary = find_sing_box()
+    if not binary:
+        return err("engine_missing", "sing-box is not installed")
+    if engine_info()["tun_capable"]:
+        return build_status()
+    real = os.path.realpath(binary)
+    try:
+        stat = os.stat(real)
+    except OSError as exc:
+        return err("setup_failed", str(exc))
+    if not os.path.isfile(real) or stat.st_uid != 0 or (stat.st_mode & 0o022):
+        return err("setup_failed", "refusing to grant capabilities to a binary not owned by root")
+    if os.geteuid() == 0:
+        command = ["setcap", "cap_net_admin+ep", real]
+    else:
+        if not which("pkexec"):
+            return err("setup_failed", "pkexec is not available")
+        if not which("setcap"):
+            return err("setup_failed", "setcap is not available")
+        command = ["pkexec", "setcap", "cap_net_admin+ep", real]
+    result = run_cmd(command, timeout=180)
+    if result is None:
+        return err("setup_failed", "could not run setcap")
+    if result.returncode != 0:
+        detail = ((result.stderr or "") + "\n" + (result.stdout or "")).strip()
+        return err("setup_failed", detail or f"setcap exited with status {result.returncode}")
+    if not engine_info()["tun_capable"]:
+        return err("setup_failed", "capability is still missing after setcap")
+    with locked():
+        clear_error_if_idle()
+    return build_status()
+
+
+def cmd_setup_install():
+    if find_sing_box():
+        return build_status()
+    if not which("pacman"):
+        return err("setup_failed", "pacman is not available")
+    base = ["pacman", "-S", "--needed", "--noconfirm", "--", "sing-box"]
+    if os.geteuid() == 0:
+        command = base
+    else:
+        if not which("pkexec"):
+            return err("setup_failed", "pkexec is not available")
+        command = ["pkexec"] + base
+    result = run_cmd(command, timeout=600)
+    if result is None:
+        return err("setup_failed", "could not run pacman")
+    if result.returncode != 0:
+        detail = ((result.stderr or "") + "\n" + (result.stdout or "")).strip()
+        return err("setup_failed", detail or f"pacman exited with status {result.returncode}")
+    if not find_sing_box():
+        return err("setup_failed", "sing-box was installed but was not found")
+    with locked():
+        clear_error_if_idle()
+    return build_status()
+
+
+def cmd_test(profile_id):
+    cfg = load_config()
+    profile = next((item for item in cfg["profiles"] if item["id"] == profile_id), None)
+    if profile is None:
+        return err("not_found", "profile not found")
+    started = time.monotonic()
+    try:
+        with socket.create_connection((profile["server"], profile["server_port"]), timeout=3.5):
+            pass
+    except (socket.timeout, TimeoutError):
+        return {"ok": False, "error": "timeout", "detail": "connection timed out"}
+    except OSError as exc:
+        return {"ok": False, "error": "test_failed", "detail": str(exc)[:200]}
+    latency = int(round((time.monotonic() - started) * 1000))
+    return {"ok": True, "latency_ms": latency, "profile_id": profile_id}
+
+
+def main(argv):
+    if len(argv) < 2:
+        return err("invalid_input", "missing command")
+    command = argv[1]
+    argument = argv[2] if len(argv) > 2 else ""
+
+    # The interactive setup commands run a polkit prompt and must not hold the
+    # state lock while the user types a password: status polling stays live.
+    if command == "setup-cap":
+        return cmd_setup_cap()
+    if command == "setup-install":
+        return cmd_setup_install()
+    if command == "test":
+        if not argument:
+            return err("invalid_input", "missing profile id")
+        return cmd_test(argument)
+
+    with locked():
+        if command == "status":
+            return build_status()
+        if command == "up":
+            return cmd_up(argument)
+        if command == "down":
+            return cmd_down()
+        if command == "resume":
+            return cmd_resume()
+        if command == "add-link":
+            if not argument:
+                return err("invalid_input", "missing link")
+            return cmd_add_link(argument)
+        if command == "save-profile":
+            if not argument:
+                return err("invalid_input", "missing profile")
+            return cmd_save_profile(argument)
+        if command == "delete-profile":
+            if not argument:
+                return err("invalid_input", "missing profile id")
+            return cmd_delete_profile(argument)
+        if command == "settings":
+            return cmd_settings(argument)
+    return err("invalid_input", f"unknown command: {command}")
+
+
+if __name__ == "__main__":
+    try:
+        result = main(sys.argv)
+    except ValueError as exc:
+        result = err("invalid_input", str(exc))
+    except Exception as exc:  # keep stdout JSON even on unexpected errors
+        result = err("internal_error", f"{type(exc).__name__}: {exc}")
+    emit(result)
+    sys.exit(0 if result.get("ok") else 1)

@@ -1,0 +1,236 @@
+# OmaProxy
+
+OmaProxy is an [Omarchy](https://omarchy.org) bar widget and popup for connecting to
+VLESS, VMess, Trojan, Shadowsocks and Hysteria2 servers through
+[sing-box](https://sing-box.sagernet.org).
+
+It works like a small desktop VPN client:
+
+- **Full tunnel (TUN)** routes **all** internet traffic — DNS included — through the
+  proxy, with LAN and private ranges left reachable directly.
+- **System proxy** opens a local HTTP/SOCKS5 proxy and points the desktop's proxy
+  settings and proxy environment variables at it.
+
+![OmaProxy popup](preview.png)
+
+## Features
+
+- Paste a share link (`vless://`, `vmess://`, `trojan://`, `ss://`, `hysteria2://`,
+  `hy2://`) to add a server, or fill in every field by hand.
+- Full manual profile editor: protocol, address/port, UUID/password, VLESS flow,
+  VMess security and alter ID, Shadowsocks method, transport (`tcp`, `ws`, `grpc`,
+  `http`, `httpupgrade`) with path/host/service name, TLS on/off, **SNI**, skip
+  certificate verification, ALPN, **uTLS fingerprint** and **Reality** public key /
+  short ID.
+- Multiple saved profiles, one-click switching (also while connected), inline edit
+  and delete confirmation, per-server TCP latency check.
+- Two routing modes, switchable without leaving the popup.
+- Connect on startup option and configurable local proxy port.
+- In-app setup for the two one-time steps: installing `sing-box` and granting the
+  TUN permission.
+- English and Turkish UI; follows the Omarchy theme, light/dark tokens, font and
+  animations.
+
+## Requirements
+
+- Omarchy with the Quattro shell plugin system.
+- [`sing-box`](https://archlinux.org/packages/extra/x86_64/sing-box/) from Arch
+  `extra` (installed with the popup button or `omarchy pkg add sing-box`).
+- `python3` (standard library only) and `glib2` (`gsettings`), both part of a normal
+  Omarchy install.
+- For **TUN mode only**, `libcap` (`getcap`/`setcap`) and `polkit` (`pkexec`), plus a
+  one-time permission grant on the `sing-box` binary. Proxy mode needs no privilege
+  at all.
+- Optional: Hyprland's `hyprctl` for live proxy environment updates. Other desktops
+  still get `systemd --user` / D-Bus activation environment updates and the
+  `environment.d` file.
+
+## Install
+
+From the Omarchy plugin marketplace, or with the Omarchy CLI:
+
+```bash
+omarchy plugin add https://github.com/umitsTASCI/omarchy-omaproxy --enable
+```
+
+For a manual checkout:
+
+```bash
+git clone https://github.com/umitsTASCI/omarchy-omaproxy \
+  ~/.config/omarchy/plugins/io.github.umitstasci.omaproxy
+omarchy plugin validate ~/.config/omarchy/plugins/io.github.umitstasci.omaproxy
+omarchy bar put io.github.umitstasci.omaproxy --section right
+```
+
+## First-time setup
+
+Open the popup by clicking the shield in the bar.
+
+1. **Install sing-box.** If it is missing, the popup shows an **Install sing-box**
+   button. It runs `pkexec pacman -S --needed --noconfirm -- sing-box` after your
+   desktop asks for your password. You can also run `omarchy pkg add sing-box`
+   yourself.
+2. **Grant TUN permission (TUN mode only).** TUN mode creates a network interface and
+   installs routes, which needs `CAP_NET_ADMIN`. Press **Grant TUN permission** in the
+   popup, or run once:
+
+   ```bash
+   sudo setcap cap_net_admin+ep "$(command -v sing-box)"
+   ```
+
+   The popup asks for your password through Omarchy's polkit agent and only grants
+   the capability to a root-owned `sing-box` binary.
+
+   Arch package updates replace the `sing-box` binary and remove its capabilities.
+   After an update the popup shows the setup banner again; press **Grant TUN
+   permission** once more.
+
+Proxy mode needs neither of these steps.
+
+## Usage
+
+- **Left-click** the shield to open the popup. **Right-click** connects or
+  disconnects using the current profile.
+- **Add a server.** Paste a share link into the field at the bottom and press
+  **Add**, or use **Manual** for the full form.
+- **Connect.** Pick a server row and press **Connect**. Clicking another server row
+  or the other mode while connected reconnects through the new choice.
+- **Latency.** The speedometer icon on each row measures TCP connect time to the
+  server's address and port. It does not test authentication or the proxy handshake.
+- **Edit / delete.** Pencil opens the editor; the trash icon asks for an inline
+  confirmation. Deleting the connected profile disconnects first.
+- **Settings.** *Connect on startup* tries to bring the tunnel up when the widget
+  loads. The *Local proxy port* (default `2080`, range 1024–65535) is the loopback
+  HTTP/SOCKS5 listener in both modes.
+
+### Modes
+
+**Full tunnel (TUN)**
+
+- Creates the `omaproxy0` TUN interface, sets routes with `auto_route` and
+  `strict_route`, and hijacks DNS.
+- Bypasses private/LAN ranges: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`,
+  `169.254.0.0/16`, `127.0.0.0/8`, `fc00::/7`, `fe80::/10`, `::1/128`.
+- Keeps the local HTTP/SOCKS5 listener on `127.0.0.1:<port>` for apps that prefer an
+  explicit proxy.
+- Runs `sing-box` as your user with only the granted capability; the widget itself
+  never runs as root.
+- Do not run two TUN clients at once; routes and DNS will conflict.
+
+**System proxy**
+
+- Runs `sing-box` with a mixed (HTTP + SOCKS5) inbound on `127.0.0.1:<port>`.
+- Sets `org.gnome.system.proxy` to manual for HTTP/HTTPS/SOCKS/FTP (GTK apps and
+  browsers that follow the desktop proxy).
+- Sets `http_proxy`, `https_proxy`, `all_proxy` (and uppercase variants) plus
+  `no_proxy=localhost,127.0.0.1,::1` through Hyprland (`hl.env`), `systemctl --user
+  set-environment`, `dbus-update-activation-environment`, and writes
+  `~/.config/environment.d/90-omarchy-omaproxy.conf` for future logins.
+- On disconnect (or if the engine dies) all of the above is reverted and the file is
+  removed.
+- Apps that were already running may need a restart to pick up new environment
+  variables, and apps that ignore both the desktop proxy and proxy variables must be
+  pointed at `127.0.0.1:<port>` manually — or use TUN mode.
+
+## Supported profiles and limits
+
+- Protocols: VLESS (including Reality and `xtls-rprx-vision` flow), VMess, Trojan,
+  Shadowsocks, Hysteria2.
+- Transports: `tcp`, `ws`, `grpc`, `http` (H2), `httpupgrade`.
+- TLS: SNI, ALPN, uTLS fingerprints (`chrome`, `firefox`, `edge`, `safari`, `360`,
+  `qq`, `ios`, `android`, `random`, `randomized`), Reality public key + short ID,
+  optional insecure mode.
+- Not supported: Shadowsocks SIP003 plugins, Hysteria2 obfuscation (Salamander),
+  xhttp/splithttp, kcp, quic transports. Links using them are rejected with an error.
+- `xtls-rprx-vision` flow requires TCP transport and TLS/Reality; the editor and
+  backend enforce this.
+
+## Where data lives
+
+| What | Path | Notes |
+| --- | --- | --- |
+| Profiles and settings | `~/.config/omarchy-omaproxy/config.json` | mode `0600`; contains server credentials in plain text, like any client configuration |
+| Runtime state | `~/.local/state/omarchy-omaproxy/state.json` | PID, mode, error, boot id |
+| Generated engine config | `~/.local/state/omarchy-omaproxy/sing-box.json` | removed on disconnect and on failed starts |
+| Engine log | `~/.local/state/omarchy-omaproxy/sing-box.log` | mode `0600`, truncated on each start |
+| Proxy env for future logins | `~/.config/environment.d/90-omarchy-omaproxy.conf` | exists only while a proxy-mode session is active |
+
+OmaProxy has no telemetry and makes no network calls of its own. It only runs
+`sing-box` against the server you configure. The generated DNS configuration uses
+Cloudflare `1.1.1.1` (plain DNS direct in proxy mode; DNS-over-HTTPS via the proxy in
+TUN mode). The latency button performs a TCP connect to your selected server.
+
+## Security notes
+
+- The backend (`scripts/omaproxy`, Python standard library) never invokes a shell:
+  every external command is an argv list. The QML side launches it with
+  `/usr/bin/python3 -E -s` and passes user input as separate arguments.
+- Privilege escalation is limited to two fixed commands launched only from explicit
+  buttons: `pkexec pacman -S --needed --noconfirm -- sing-box` and
+  `pkexec setcap cap_net_admin+ep <sing-box>`. The capability helper refuses to touch
+  a binary that is not a root-owned, non-group/world-writable regular file.
+- Share links and profile fields are validated and bounded; the generated sing-box
+  configuration is checked with `sing-box check` before launch.
+- A lock file prevents two actions from racing; state is written atomically; the
+  engine is stopped and verified by PID/cmdline, and dead processes are detected
+  (including across reboots via the kernel boot ID).
+- Dynamic display text uses `Text.PlainText`; text passed to the bar tooltip sink is
+  stripped of markup and control characters.
+- The plugin never edits `shell.json` or other Omarchy configuration.
+
+## Troubleshooting
+
+- **`TUN permission is missing`** — press **Grant TUN permission** (or run the
+  `setcap` command above). If `sing-box` was updated, grant it again.
+- **`sing-box is not installed`** — install it from the popup or with
+  `omarchy pkg add sing-box`.
+- **Tunnel starts then stops (`engine_exited` / `start_failed`)** — open the popup;
+  the last lines of `~/.local/state/omarchy-omaproxy/sing-box.log` are shown in the
+  error box. Common causes: wrong UUID/password/SNI, server unreachable, or another
+  process using the local port.
+- **Proxy mode connects but an app still uses the real connection** — restart the
+  app, point it at `127.0.0.1:<port>`, or use TUN mode. TUN captures every app that
+  uses the normal routing table.
+- **Reality fails** — check the public key, short ID, SNI and fingerprint; Reality
+  needs a TLS/Reality profile and TCP transport (Vision flow optional).
+- **Port already in use** — change *Local proxy port* under Settings.
+
+## Removal
+
+1. Disconnect in the popup so the engine stops and proxy/environment changes are
+   reverted (the `environment.d` file is removed automatically).
+2. Remove the plugin:
+
+   ```bash
+   omarchy plugin disable io.github.umitstasci.omaproxy
+   omarchy plugin remove io.github.umitstasci.omaproxy --yes
+   ```
+
+3. Optionally delete saved profiles and state, and remove the capability:
+
+   ```bash
+   rm -rf ~/.config/omarchy-omaproxy ~/.local/state/omarchy-omaproxy
+   sudo setcap -r "$(command -v sing-box)" 2>/dev/null || true
+   ```
+
+## Development
+
+```bash
+python3 -m unittest discover -s tests -v   # backend parser/generator tests
+node tests/test_model.mjs                   # Model.js + i18n catalog tests
+omarchy plugin validate .
+```
+
+Files:
+
+- `BarWidget.qml` — bar mark, popup pages, process orchestration.
+- `ProfileForm.qml` — manual server editor; `BoundDropdown.qml`, `FormLabel.qml`,
+  `FormSwitch.qml`, `ErrorBanner.qml` — form building blocks.
+- `scripts/omaproxy` — profile storage, share-link parsing, sing-box config
+  generation, process/system-proxy handling, setup helpers.
+- `Model.js` — payload normalization, error mapping, tooltip sanitizing, constants.
+- `i18n/en.json`, `i18n/tr.json` — UI strings.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
