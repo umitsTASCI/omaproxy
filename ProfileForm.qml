@@ -50,7 +50,8 @@ Item {
       { value: "trojan", label: "Trojan" },
       { value: "shadowsocks", label: "Shadowsocks" },
       { value: "hysteria2", label: "Hysteria2" },
-      { value: "socks", label: "SOCKS5" }
+      { value: "socks", label: "SOCKS5" },
+      { value: "http", label: "HTTP" }
     ]
   }
 
@@ -97,6 +98,7 @@ Item {
     if (Model.PROTOCOLS.indexOf(value) === -1) return
     protocol = value
     if (Model.forcesTls(value)) tlsEnabled = true
+    else if (value === "http" || value === "socks" || value === "shadowsocks") tlsEnabled = false
     if (!Model.supportsReality(value)) realityEnabled = false
     if (!Model.supportsTransport(value)) {
       transport = "tcp"
@@ -137,6 +139,7 @@ Item {
     pathField.text = typeof tr.path === "string" ? tr.path : ""
     hostField.text = typeof tr.host === "string" ? tr.host : ""
     serviceField.text = typeof tr.service_name === "string" ? tr.service_name : ""
+    groupField.text = typeof d.group === "string" ? d.group : ""
 
     var tls = d.tls && typeof d.tls === "object" ? d.tls : {}
     tlsEnabled = tls.enabled !== undefined
@@ -167,6 +170,7 @@ Item {
     var profile = {
       type: protocol,
       name: nameField.text.trim(),
+      group: groupField.text.trim(),
       server: serverField.text.trim(),
       server_port: portField.text.trim(),
       uuid: (protocol === "vless" || protocol === "vmess") ? uuidField.text.trim() : "",
@@ -241,6 +245,21 @@ Item {
           fontFamily: Style.font.family
           onChanged: function (value) { form.setProtocol(value) }
         }
+      }
+    }
+
+    // ---- Group
+    Column {
+      width: parent.width
+      spacing: Style.space(4)
+      FormLabel { text: strings.t("form.group"); width: parent.width }
+      TextField {
+        id: groupField
+        width: parent.width
+        foreground: form.fg
+        accent: form.accent
+        placeholderText: strings.t("form.group_placeholder")
+        onAccepted: form.submitted(form.buildProfile())
       }
     }
 

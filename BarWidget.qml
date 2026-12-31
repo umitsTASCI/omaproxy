@@ -6,7 +6,8 @@ import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
-// OmaProxy — a VLESS/VMess/Trojan/Shadowsocks/Hysteria2 client for the bar.
+// OmaProxy — a VLESS/VMess/Trojan/Shadowsocks/Hysteria2/SOCKS5/HTTP client
+// for the bar, with a full dashboard popup.
 //
 // The QML side owns presentation and view state only. Every profile, config
 // and process decision lives in scripts/omaproxy, reached through argv arrays
@@ -24,11 +25,16 @@ BarWidget {
   readonly property color urgent: Commons.Color.urgent
   readonly property color dim: Qt.darker(Commons.Color.popups.text, 1.45)
 
+  signal linkAddsChanged()
+  signal subImportsChanged()
+  signal backupImportsChanged()
+
   // ---- view state
   property bool popupOpen: false
   property var appConfig: Model.normalizeConfig(null)
   property var runState: Model.normalizeRuntime(null)
   property var engineInfo: Model.normalizeEngine(null)
+  property string version: ""
   property string logTail: ""
   property bool statusLoaded: false
   property bool initialHandled: false
@@ -39,13 +45,15 @@ BarWidget {
   property string actionError: ""
   property string actionDetail: ""
   property string notice: ""
+  property var noticeArgs: []
   property string page: "main"
-  property bool showSettings: false
+  property string pageTab: "dashboard"
   property string deleteConfirmId: ""
   property string testingId: ""
   property string testTargetId: ""
+  property bool pingingAll: false
+  property var testQueue: []
   property var latencies: ({})
-  property bool portDirty: false
   property string statusStderr: ""
   property bool statusInFlight: false
   property bool resumeInFlight: false
@@ -54,17 +62,40 @@ BarWidget {
   property string actionStdout: ""
   property string actionStderr: ""
   property string searchQuery: ""
-  property int noticeCount: -1
+  property string groupFilter: ""
+  property string sortMode: "favorites"
   property var exitInfo: ({})
   property bool exitInfoLoading: false
   property bool healthChecking: false
   property bool healthChecked: false
   property bool healthHealthy: false
   property string healthDetail: ""
+  property int healthLatencyMs: -1
   property real lastHealthAt: 0
   property real lastAutoRotateAt: 0
   property double nowMs: Date.now()
-  property var testQueue: []
+
+  // live traffic from the engine's Clash API stream
+  property real trafficUp: 0
+  property real trafficDown: 0
+  property var trafficDownSeries: []
+  property var trafficUpSeries: []
+
+  // connections, speed test, diagnostics, logs and backup tools
+  property var connections: null
+  property bool connectionsLoading: false
+  property bool speedTesting: false
+  property var speedResult: null
+  property string speedError: ""
+  property string diagnosticsText: ""
+  property bool diagnosticsLoading: false
+  property string logsText: ""
+  property bool logsLoading: false
+  property bool backupExporting: false
+  property string backupExport: ""
+  property int backupExportCount: 0
+  property bool backupImporting: false
+  property string backupImportMode: "merge"
 
   function profileById(id) {
     var list = root.profiles
@@ -81,7 +112,8 @@ BarWidget {
   // ---- derived backend state
   readonly property var profiles: root.appConfig.profiles
   readonly property var appSettings: root.appConfig.settings
-  readonly property string routeMode: root.appSettings.mode === "proxy" ? "proxy" : "tun"
+  readonly property string routeMode: root.appSettings.mode === "proxy" ? "proxy"
+    : (root.appSettings.mode === "local" ? "local" : "tun")
   readonly property string activeProfileId: root.appSettings.active_profile || ""
   readonly property var activeProfile: root.profileById(root.activeProfileId)
   readonly property string chainProfileId: root.appSettings.chain_profile || ""
@@ -97,7 +129,8 @@ BarWidget {
     }
     return options
   }
-  readonly property var filteredProfiles: Model.filterProfiles(root.profiles, root.searchQuery)
+  readonly property var filteredProfiles: Model.filterProfiles(root.profiles, root.searchQuery,
+    root.sortMode, root.latencies, root.groupFilter)
   readonly property bool searching: root.searchQuery.trim() !== ""
   readonly property bool testAllBusy: root.testingId !== "" || (root.testQueue && root.testQueue.length > 0)
   readonly property string uptimeText: Model.formatUptime(root.runState.started_at, root.nowMs)
@@ -116,15 +149,8 @@ BarWidget {
     if (!root.healthChecked) return ""
     return root.healthHealthy ? strings.t("health.healthy") : strings.t("health.unhealthy")
   }
+  readonly property string healthLatencyLabel: root.healthLatencyMs >= 0 ? String(root.healthLatencyMs) : ""
   readonly property color healthColor: (root.healthChecking || !root.healthChecked) ? root.dim : (root.healthHealthy ? root.accent : root.urgent)
-  readonly property var rotateOptions: [
-    { value: "0", label: strings.t("settings.rotate_off") },
-    { value: "5", label: strings.t("settings.rotate_minutes").arg(5) },
-    { value: "15", label: strings.t("settings.rotate_minutes").arg(15) },
-    { value: "30", label: strings.t("settings.rotate_minutes").arg(30) },
-    { value: "60", label: strings.t("settings.rotate_minutes").arg(60) },
-    { value: "120", label: strings.t("settings.rotate_minutes").arg(120) }
-  ]
   readonly property string routeName: {
     if (!root.activeProfile) return ""
     if (root.chainActive) return root.activeProfile.name + " \u2192 " + root.chainProfile.name
@@ -136,6 +162,8 @@ BarWidget {
     || root.busyKind === "mode" || root.busyKind === "select"
     || root.busyKind === "proxy-connect" || root.busyKind === "ip-change"
     || root.busyKind === "clipboard-connect" || root.busyKind === "clipboard-chain"
+    || root.busyKind === "network-settings" || root.busyKind === "routing-settings"
+    || root.busyKind === "chain-swap"
   readonly property string errorCode: root.actionError !== "" ? root.actionError : root.runState.error
   readonly property string errorDetail: root.actionError !== "" ? root.actionDetail : root.runState.error_detail
   readonly property bool hasError: root.errorCode !== ""
@@ -143,8 +171,14 @@ BarWidget {
   readonly property bool needsCap: root.engineInfo.installed && !root.engineInfo.tun_capable
   readonly property bool engineNeedsSetup: root.needsInstall || (root.routeMode === "tun" && root.needsCap)
 
-  readonly property string modeLabel: root.routeMode === "proxy" ? strings.t("mode.proxy_short") : strings.t("mode.tun_short")
-  readonly property string connectedModeLabel: root.runState.mode === "proxy" ? strings.t("mode.proxy_short") : strings.t("mode.tun_short")
+  readonly property int connActive: root.connections ? root.connections.active : 0
+  readonly property real connDownTotal: root.connections ? root.connections.download_total : 0
+  readonly property real connUpTotal: root.connections ? root.connections.upload_total : 0
+
+  readonly property string modeLabel: root.routeMode === "proxy" ? strings.t("mode.proxy_short")
+    : (root.routeMode === "local" ? strings.t("mode.local_short") : strings.t("mode.tun_short"))
+  readonly property string connectedModeLabel: root.runState.mode === "proxy" ? strings.t("mode.proxy_short")
+    : (root.runState.mode === "local" ? strings.t("mode.local_short") : strings.t("mode.tun_short"))
   readonly property string connectedName: {
     var id = root.runState.profile_id
     var name = root.profileNameOrId(id)
@@ -181,7 +215,7 @@ BarWidget {
     : root.dim
 
   readonly property string headerGlyph: root.connected
-    ? (root.runState.mode === "proxy" ? Model.GLYPHS.proxy : Model.GLYPHS.tun)
+    ? (root.runState.mode === "proxy" ? Model.GLYPHS.proxy : (root.runState.mode === "local" ? "\u{F0425}" : Model.GLYPHS.tun))
     : (root.hasError ? Model.GLYPHS.alert : Model.GLYPHS.disconnected)
 
   readonly property string toggleLabel: {
@@ -209,6 +243,29 @@ BarWidget {
     return Model.sanitizeTooltip(text, 160)
   }
 
+  readonly property string noticeText: {
+    if (root.notice === "") return ""
+    var text = strings.t(root.notice)
+    var args = root.noticeArgs || []
+    if (args.length >= 1) text = text.arg(args[0])
+    if (args.length >= 2) text = text.arg(args[1])
+    return text
+  }
+
+  readonly property string pingSummaryLabel: {
+    if (!root.profiles || root.profiles.length === 0) return ""
+    var count = 0
+    for (var i = 0; i < root.profiles.length; i++) {
+      var entry = root.latencies[root.profiles[i].id]
+      if (entry && (typeof entry.ms === "number" || typeof entry.error === "string")) count++
+    }
+    if (count === 0) return ""
+    return strings.t("tools.ping_summary").arg(count).arg(root.profiles.length)
+  }
+
+  readonly property string tabTitleKey: "nav." + root.pageTab
+  readonly property string tabSubtitleKey: "page." + root.pageTab + "_sub"
+
   // Height the editor wants when unconstrained. The popup adds its own padding.
   readonly property real editDesiredHeight: editorHeader.height + editorFooter.height
     + profileForm.implicitHeight + Style.space(20)
@@ -222,18 +279,27 @@ BarWidget {
 
   // ---------------------------------------------------------------- backend
 
-  function applyStatus(result) {
+  function applyResult(result) {
     root.appConfig = result.config
     root.runState = result.runtime
     root.engineInfo = result.engine
     root.logTail = result.log_tail || ""
+    if (result.version) root.version = result.version
     root.statusLoaded = true
     if (!result.runtime.running) {
       if (root.exitInfo && root.exitInfo.ip) root.exitInfo = ({})
       root.healthChecked = false
       root.healthDetail = ""
+      root.healthLatencyMs = -1
+      if (result.runtime.error === "engine_exited" && root.appSettings.auto_reconnect
+          && root.activeProfileId !== "" && !root.busy && !root.resumeInFlight) {
+        autoReconnectTimer.restart()
+      }
     }
-    if (!root.portDirty) portSettingField.text = String(result.config.settings.port)
+  }
+
+  function applyStatus(result) {
+    root.applyResult(result)
     if (!root.initialHandled) {
       root.initialHandled = true
       var s = result.config.settings
@@ -275,6 +341,7 @@ BarWidget {
     root.actionError = ""
     root.actionDetail = ""
     root.notice = ""
+    root.noticeArgs = []
     root.actionStdout = ""
     root.actionStderr = ""
     root.actionStreamDone = false
@@ -306,33 +373,22 @@ BarWidget {
       return
     }
 
-    root.appConfig = result.config
-    root.runState = result.runtime
-    root.engineInfo = result.engine
-    root.logTail = result.log_tail || ""
-    root.statusLoaded = true
+    root.applyResult(result)
     root.actionError = ""
     root.actionDetail = ""
-    if (!root.portDirty) portSettingField.text = String(result.config.settings.port)
-    if (!result.runtime.running) {
-      if (root.exitInfo && root.exitInfo.ip) root.exitInfo = ({})
-      root.healthChecked = false
-      root.healthDetail = ""
-    }
 
     // Start/check failures arrive as a valid payload with runtime.error.
     if (result.runtime.error !== "") return
 
-    root.noticeCount = -1
+    root.noticeArgs = []
     if (kind === "import-sub") {
       var addedCount = typeof result.added_count === "number" ? result.added_count : 0
       if (addedCount > 0) {
         root.notice = "notice.sub_added"
-        root.noticeCount = addedCount
-        subField.text = ""
+        root.noticeArgs = [addedCount]
+        root.subImportsChanged()
       } else {
         root.notice = "notice.sub_none"
-        root.noticeCount = -1
       }
       root.pruneLatencies()
     } else if (kind === "export-link") {
@@ -340,30 +396,41 @@ BarWidget {
         try { Quickshell.clipboardText = result.link } catch (e) { }
         root.notice = "notice.link_copied"
       }
+    } else if (kind === "backup-import") {
+      if (result.restored === true) {
+        root.notice = "notice.backup_restored"
+      } else {
+        root.notice = "notice.backup_merged"
+        root.noticeArgs = [result.added_count || 0, result.skipped_count || 0]
+      }
+      root.backupImportsChanged()
+      root.pruneLatencies()
     } else if (noticeKey !== "") {
       root.notice = noticeKey
     }
 
     if (kind === "add-link") {
-      linkField.text = ""
+      root.linkAddsChanged()
       root.pruneLatencies()
     } else if (kind === "save-profile") {
       root.page = "main"
     } else if (kind === "delete-profile") {
       root.deleteConfirmId = ""
       root.pruneLatencies()
-    } else if (kind === "settings") {
-      root.portDirty = false
-      portSettingField.text = String(result.config.settings.port)
-    } else if (kind === "connect" || kind === "disconnect" || kind === "mode" || kind === "select"
-               || kind === "proxy-connect" || kind === "ip-change"
-               || kind === "clipboard-connect" || kind === "clipboard-chain") {
+    } else if (kind === "import-sub") {
+      root.pruneLatencies()
+    }
+    if (kind === "connect" || kind === "disconnect" || kind === "mode" || kind === "select"
+        || kind === "proxy-connect" || kind === "ip-change"
+        || kind === "clipboard-connect" || kind === "clipboard-chain"
+        || kind === "network-settings" || kind === "routing-settings" || kind === "chain-swap") {
       root.deleteConfirmId = ""
       if (result.runtime.running) {
         root.nowMs = Date.now()
         root.healthChecked = true
         root.healthHealthy = true
         root.healthDetail = ""
+        root.healthLatencyMs = -1
         root.lastHealthAt = Date.now()
         root.fetchExitInfo()
       }
@@ -393,7 +460,10 @@ BarWidget {
 
   function startNextTest() {
     if (root.testingId !== "" || testProc.running) return
-    if (!root.testQueue || root.testQueue.length === 0) return
+    if (!root.testQueue || root.testQueue.length === 0) {
+      root.pingingAll = false
+      return
+    }
     var remaining = root.testQueue.slice(0)
     var id = remaining.shift()
     root.testQueue = remaining
@@ -403,13 +473,16 @@ BarWidget {
     }
     root.testingId = id
     root.testTargetId = id
-    testProc.command = [root.pythonPath, "-E", "-s", root.scriptPath, "test", id]
+    testProc.currentId = id
+    testProc.resultReceived = false
+    testProc.command = [root.pythonPath, "-E", "-s", root.scriptPath, "ping", id]
     testProc.running = true
     testWatchdog.restart()
   }
 
   function testProfile(id) {
     if (root.testAllBusy || root.testingId !== "" || testProc.running || typeof id !== "string" || id === "") return
+    root.pingingAll = false
     root.testQueue = [id]
     root.startNextTest()
   }
@@ -419,27 +492,90 @@ BarWidget {
     var ids = []
     for (var i = 0; i < root.profiles.length; i++) ids.push(root.profiles[i].id)
     if (ids.length === 0) return
+    root.pingingAll = true
     root.testQueue = ids
     root.startNextTest()
   }
 
+  function pingAllProfiles() {
+    root.testAllProfiles()
+  }
+
   function handleTestOutput(text) {
-    var raw = null
-    try {
-      raw = JSON.parse((text || "").slice(0, 65536))
-    } catch (e) {
-      raw = null
-    }
+    var parsed = Model.parsePing(text)
     var id = root.testTargetId
     if (!id) return
-    if (raw && raw.ok === true) {
-      var ms = Number(raw.latency_ms)
-      if (!isFinite(ms) || ms < 0) ms = 0
-      root.setLatency(id, { ms: Math.round(ms) })
+    testProc.resultReceived = true
+    if (parsed && parsed.ok) {
+      root.setLatency(id, {
+        ms: parsed.ms,
+        min_ms: parsed.min_ms,
+        max_ms: parsed.max_ms,
+        avg_ms: parsed.avg_ms,
+        jitter_ms: parsed.jitter_ms,
+        loss_percent: parsed.loss_percent
+      })
     } else {
-      var code = raw && typeof raw.error === "string" ? raw.error.slice(0, 64) : "test_failed"
-      root.setLatency(id, { error: code })
+      root.setLatency(id, { error: parsed ? parsed.error : "test_failed" })
     }
+  }
+
+  function latencyLabel(id) {
+    if (root.testingId === id) return ""
+    var entry = root.latencies[id]
+    if (!entry) return ""
+    if (typeof entry.ms === "number") return strings.t("servers.latency").arg(Commons.I18n.formatNumber(entry.ms))
+    return "\u2014"
+  }
+
+  function latencyColor(id) {
+    if (root.testingId === id) return root.popupFg
+    var entry = root.latencies[id]
+    if (!entry) return root.dim
+    if (typeof entry.ms === "number") {
+      if (entry.ms < 150) return root.accent
+      if (entry.ms < 400) return root.popupFg
+      return root.urgent
+    }
+    return root.urgent
+  }
+
+  function latencyTooltip(id) {
+    var entry = root.latencies[id]
+    if (!entry) return strings.t("servers.ping")
+    if (typeof entry.ms === "number") {
+      var jitter = typeof entry.jitter_ms === "number" ? entry.jitter_ms : 0
+      var loss = typeof entry.loss_percent === "number" ? entry.loss_percent : 0
+      return strings.t("servers.latency_detail").arg(entry.ms).arg(jitter).arg(loss)
+    }
+    if (typeof entry.error === "string" && entry.error !== "") return strings.t(Model.errorKey(entry.error))
+    return strings.t("servers.ping")
+  }
+
+  // ---------------------------------------------------------------- traffic
+
+  function handleTrafficLine(line) {
+    var parsed = Model.parseTrafficLine(line)
+    if (!parsed) return
+    root.trafficUp = parsed.up
+    root.trafficDown = parsed.down
+    var maxSamples = 48
+    var nextDown = root.trafficDownSeries.slice(-(maxSamples - 1))
+    nextDown.push(parsed.down)
+    root.trafficDownSeries = nextDown
+    var nextUp = root.trafficUpSeries.slice(-(maxSamples - 1))
+    nextUp.push(parsed.up)
+    root.trafficUpSeries = nextUp
+  }
+
+  function startTrafficStream() {
+    if (!root.connected || trafficProc.running) return
+    trafficProc.running = true
+  }
+
+  function stopTrafficStream() {
+    trafficRestartTimer.stop()
+    if (trafficProc.running) trafficProc.running = false
   }
 
   // ---------------------------------------------------------------- actions
@@ -500,9 +636,21 @@ BarWidget {
     root.runAction("export-link", ["export-link", id], 12000, "")
   }
 
-  function addSubscription() {
+  function duplicateProfile(id) {
+    if (root.busy || typeof id !== "string" || id === "") return
+    root.runAction("duplicate-profile", ["duplicate-profile", id], 12000, "notice.duplicated")
+  }
+
+  function addLink(text) {
     if (root.busy) return
-    var url = subField.text.trim()
+    var uri = String(text || "").trim()
+    if (uri === "") return
+    root.runAction("add-link", ["add-link", uri], 12000, "notice.added")
+  }
+
+  function addSubscription(text) {
+    if (root.busy) return
+    var url = String(text || "").trim()
     if (url === "") return
     root.runAction("import-sub", ["import-sub", url], 45000, "")
   }
@@ -536,6 +684,7 @@ BarWidget {
     root.healthChecked = true
     root.healthHealthy = result.healthy
     root.healthDetail = result.detail
+    root.healthLatencyMs = result.healthy ? result.latency_ms : -1
     if (!result.healthy && root.appSettings.auto_failover && root.connected && !root.busy) {
       var now = Date.now()
       if (now - root.lastAutoRotateAt > 60000) {
@@ -550,18 +699,79 @@ BarWidget {
     var minutes = parseInt(String(value), 10)
     if (!isFinite(minutes) || minutes < 0 || minutes > 1440) return
     if (minutes === root.appSettings.rotate_minutes) return
-    root.runAction("settings", ["settings", JSON.stringify({ rotate_minutes: minutes })], 10000, "")
+    root.runAction("settings", ["settings", JSON.stringify({ rotate_minutes: minutes })], 10000, "notice.settings_saved")
   }
 
   function setAutoFailover(value) {
     if (root.busy) return
-    root.runAction("settings", ["settings", JSON.stringify({ auto_failover: value === true })], 10000, "")
+    root.runAction("settings", ["settings", JSON.stringify({ auto_failover: value === true })], 10000, "notice.settings_saved")
+  }
+
+  function setAutoConnect(value) {
+    if (root.busy) return
+    root.runAction("settings", ["settings", JSON.stringify({ auto_connect: value === true })], 10000, "notice.settings_saved")
+  }
+
+  function setAutoReconnect(value) {
+    if (root.busy) return
+    root.runAction("settings", ["settings", JSON.stringify({ auto_reconnect: value === true })], 10000, "notice.settings_saved")
   }
 
   function setMode(value) {
-    if (root.busy || (value !== "tun" && value !== "proxy") || value === root.routeMode) return
+    if (root.busy || Model.MODES.indexOf(value) === -1 || value === root.routeMode) return
     if (root.connected) root.runAction("mode", ["up", JSON.stringify({ mode: value })], 25000, "")
     else root.runAction("settings", ["settings", JSON.stringify({ mode: value })], 10000, "")
+  }
+
+  function setDnsStrategy(value) {
+    if (root.busy || Model.DNS_STRATEGIES.indexOf(value) === -1) return
+    if (value === root.appSettings.dns_strategy) return
+    if (root.connected) root.runAction("network-settings",
+      ["up", JSON.stringify({ force: true, dns_strategy: value })], 30000, "notice.network_saved")
+    else root.runAction("network-settings",
+      ["settings", JSON.stringify({ dns_strategy: value })], 10000, "notice.network_saved")
+  }
+
+  function applyNetworkSettings(portText, dnsText, mtuText) {
+    if (root.busy) return
+    var port = parseInt(String(portText || "").trim(), 10)
+    var mtu = parseInt(String(mtuText || "").trim(), 10)
+    var dns = String(dnsText || "").trim()
+    if (!isFinite(port) || port < 1024 || port > 65535 || !isFinite(mtu) || mtu < 576 || mtu > 9000 || dns === "") {
+      root.actionError = "invalid_input"
+      root.actionDetail = ""
+      root.notice = ""
+      return
+    }
+    var payload = { port: port, dns_server: dns, mtu: mtu }
+    if (root.connected) {
+      var overrides = { force: true, port: port, dns_server: dns, mtu: mtu }
+      root.runAction("network-settings", ["up", JSON.stringify(overrides)], 30000, "notice.network_saved")
+    } else {
+      root.runAction("network-settings", ["settings", JSON.stringify(payload)], 10000, "notice.network_saved")
+    }
+  }
+
+  function saveRouting(bypassDomains, bypassIps, bypassProcesses, blockDomains) {
+    if (root.busy) return
+    var payload = {
+      bypass_domains: String(bypassDomains || ""),
+      bypass_ips: String(bypassIps || ""),
+      bypass_processes: String(bypassProcesses || ""),
+      block_domains: String(blockDomains || "")
+    }
+    if (root.connected) {
+      var overrides = {
+        force: true,
+        bypass_domains: payload.bypass_domains,
+        bypass_ips: payload.bypass_ips,
+        bypass_processes: payload.bypass_processes,
+        block_domains: payload.block_domains
+      }
+      root.runAction("routing-settings", ["up", JSON.stringify(overrides)], 30000, "notice.routing_saved")
+    } else {
+      root.runAction("routing-settings", ["settings", JSON.stringify(payload)], 10000, "notice.routing_saved")
+    }
   }
 
   function selectProfile(id) {
@@ -584,11 +794,17 @@ BarWidget {
     else root.runAction("settings", ["settings", JSON.stringify({ chain_profile: id })], 10000, "")
   }
 
-  function addLink() {
-    if (root.busy) return
-    var uri = linkField.text.trim()
-    if (uri === "") return
-    root.runAction("add-link", ["add-link", uri], 12000, "notice.added")
+  function swapChain() {
+    if (root.busy || !root.chainActive) return
+    var first = root.activeProfileId
+    var second = root.chainProfileId
+    if (root.connected) {
+      root.runAction("chain-swap", ["up", JSON.stringify({ profile_id: second, chain_profile: first })],
+        25000, "notice.chain_swapped")
+    } else {
+      root.runAction("chain-swap", ["settings", JSON.stringify({ profile_id: second, chain_profile: first })],
+        10000, "notice.chain_swapped")
+    }
   }
 
   function openNewProfile() {
@@ -626,22 +842,6 @@ BarWidget {
     root.runAction("delete-profile", ["delete-profile", id], 12000, "notice.deleted")
   }
 
-  function setAutoConnect(value) {
-    if (root.busy) return
-    root.runAction("settings", ["settings", JSON.stringify({ auto_connect: value === true })], 10000, "")
-  }
-
-  function applyPort() {
-    if (root.busy) return
-    var raw = portSettingField.text.trim()
-    if (raw === "") return
-    if (raw === String(root.appSettings.port)) {
-      root.portDirty = false
-      return
-    }
-    root.runAction("settings", ["settings", JSON.stringify({ port: raw })], 10000, "settings.port_applied")
-  }
-
   function installEngine() {
     if (root.busy) return
     root.runAction("setup-install", ["setup-install"], 600000, "notice.installed")
@@ -652,57 +852,250 @@ BarWidget {
     root.runAction("setup-cap", ["setup-cap"], 180000, "notice.cap_granted")
   }
 
-  function latencyLabel(id) {
-    if (root.testingId === id) return ""
-    var entry = root.latencies[id]
-    if (!entry) return ""
-    if (typeof entry.ms === "number") return strings.t("servers.latency").arg(Commons.I18n.formatNumber(entry.ms))
-    return "\u2014"
+  function setSearchQuery(value) {
+    root.searchQuery = String(value || "").slice(0, 64)
   }
 
-  function latencyColor(id) {
-    if (root.testingId === id) return root.popupFg
-    var entry = root.latencies[id]
-    if (!entry) return root.dim
-    if (typeof entry.ms === "number") {
-      if (entry.ms < 150) return root.accent
-      if (entry.ms < 400) return root.popupFg
-      return root.urgent
+  function setGroupFilter(value) {
+    root.groupFilter = String(value || "").slice(0, 32)
+  }
+
+  function setSortMode(value) {
+    if (value !== "favorites" && value !== "name" && value !== "protocol" && value !== "latency") return
+    root.sortMode = value
+  }
+
+  function gotoTab(tab) {
+    if (tab !== "dashboard" && tab !== "servers" && tab !== "chain" && tab !== "import"
+        && tab !== "tools" && tab !== "settings" && tab !== "logs") return
+    root.pageTab = tab
+    root.deleteConfirmId = ""
+    root.notice = ""
+    root.noticeArgs = []
+    if (tab === "logs") root.runLogs()
+    else if (tab === "tools") {
+      if (root.connected) root.fetchConnections()
+    } else if (tab === "settings") {
+      settingsPage.syncFields()
     }
-    return root.urgent
+  }
+
+  // ---------------------------------------------------------------- tools
+
+  function runSpeedTest() {
+    if (root.speedTesting || speedProc.running) return
+    root.speedError = ""
+    if (!root.connected) {
+      root.speedError = "not_connected"
+      return
+    }
+    root.speedTesting = true
+    speedProc.running = true
+    speedWatchdog.restart()
+  }
+
+  function handleSpeedOutput(text) {
+    var parsed = Model.parseSpeedTest(text)
+    if (parsed && parsed.ok) {
+      root.speedResult = parsed
+      root.speedError = ""
+    } else {
+      root.speedError = parsed ? parsed.error : "test_failed"
+    }
+  }
+
+  function fetchConnections() {
+    if (!root.connected) {
+      root.connections = null
+      return
+    }
+    if (root.connectionsLoading || connectionsProc.running) return
+    root.connectionsLoading = true
+    connectionsProc.running = true
+    connectionsWatchdog.restart()
+  }
+
+  function handleConnectionsOutput(text) {
+    var parsed = Model.parseConnections(text)
+    if (parsed) root.connections = parsed
+    else if (!root.connected) root.connections = null
+  }
+
+  function runDiagnostics() {
+    if (root.diagnosticsLoading || diagnosticsProc.running) return
+    root.diagnosticsLoading = true
+    diagnosticsProc.running = true
+    diagnosticsWatchdog.restart()
+  }
+
+  function handleDiagnosticsOutput(text) {
+    var parsed = Model.parseDiagnostics(text)
+    if (parsed) root.diagnosticsText = parsed.diagnostics
+    else if (text !== "") {
+      var raw = Model.safeJson(text)
+      if (raw && raw.ok !== true) {
+        root.actionError = Model.cleanCode(raw.error) || "backend_failed"
+        root.actionDetail = ""
+      }
+    }
+  }
+
+  function copyDiagnostics() {
+    if (root.diagnosticsText === "") return
+    try { Quickshell.clipboardText = root.diagnosticsText } catch (e) { }
+    root.notice = "notice.diag_copied"
+    root.noticeArgs = []
+  }
+
+  function runLogs() {
+    if (root.logsLoading || logsProc.running) return
+    root.logsLoading = true
+    logsProc.running = true
+    logsWatchdog.restart()
+  }
+
+  function handleLogsOutput(text) {
+    var parsed = Model.parseLogs(text)
+    if (parsed) root.logsText = parsed.log_tail
+    Qt.callLater(function () { if (root.pageTab === "logs") logsPage.scrollToEnd() })
+  }
+
+  function copyLogs() {
+    var text = root.logsText !== "" ? root.logsText : root.logTail
+    if (text === "") return
+    try { Quickshell.clipboardText = text } catch (e) { }
+    root.notice = "notice.logs_copied"
+    root.noticeArgs = []
+  }
+
+  // ---------------------------------------------------------------- backup
+
+  function runBackupExport() {
+    if (root.backupExporting || backupExportProc.running) return
+    root.backupExporting = true
+    root.backupExport = ""
+    root.backupExportCount = 0
+    backupExportProc.running = true
+    backupExportWatchdog.restart()
+  }
+
+  function handleBackupExportOutput(text) {
+    var parsed = Model.parseBackupExport(text)
+    if (parsed) {
+      root.backupExport = parsed.backup
+      root.backupExportCount = parsed.profile_count
+      root.notice = "notice.backup_ready"
+      root.noticeArgs = []
+    } else if (text !== "") {
+      root.actionError = "backend_failed"
+      root.actionDetail = ""
+    }
+  }
+
+  function copyBackup() {
+    if (root.backupExport === "") return
+    try { Quickshell.clipboardText = root.backupExport } catch (e) { }
+    root.notice = "notice.backup_copied"
+    root.noticeArgs = []
+  }
+
+  function setBackupImportMode(value) {
+    if (value === "merge" || value === "replace") root.backupImportMode = value
+  }
+
+  function importBackup(text) {
+    if (root.busy || root.backupImporting || backupImportProc.running) return
+    var raw = String(text || "").trim()
+    if (raw === "" || raw.length > 2000000) {
+      root.actionError = "invalid_input"
+      root.actionDetail = ""
+      root.notice = ""
+      return
+    }
+    root.actionError = ""
+    root.actionDetail = ""
+    root.notice = ""
+    root.noticeArgs = []
+    root.backupImporting = true
+    backupImportProc.pendingText = raw
+    backupImportProc.command = [root.pythonPath, "-E", "-s", root.scriptPath, "backup-import", root.backupImportMode]
+    backupImportProc.running = true
+    backupImportWatchdog.restart()
+  }
+
+  function handleBackupImportOutput(text) {
+    var result = Model.parsePayload(text)
+    if (!result.ok) {
+      root.actionError = result.error
+      root.actionDetail = result.detail
+      return
+    }
+    root.applyResult(result)
+    root.actionError = ""
+    root.actionDetail = ""
+    root.noticeArgs = []
+    if (result.restored === true) {
+      root.notice = "notice.backup_restored"
+    } else {
+      root.notice = "notice.backup_merged"
+      root.noticeArgs = [result.added_count || 0, result.skipped_count || 0]
+    }
+    root.backupImportsChanged()
+    root.pruneLatencies()
   }
 
   onPopupOpenChanged: {
     if (popupOpen) {
       root.page = "main"
+      root.pageTab = "dashboard"
       root.deleteConfirmId = ""
       root.notice = ""
-      root.noticeCount = -1
+      root.noticeArgs = []
       root.searchQuery = ""
-      if (typeof searchField !== "undefined") searchField.text = ""
-      root.portDirty = false
-      portSettingField.text = String(root.appSettings.port)
+      root.groupFilter = ""
+      root.sortMode = "favorites"
       root.refreshStatus()
       if (root.connected) {
         root.fetchExitInfo()
         if (Date.now() - root.lastHealthAt > 30000) root.checkHealth()
+        root.fetchConnections()
       }
     }
   }
 
   onNoticeChanged: {
-    if (root.notice === "") root.noticeCount = -1
+    if (root.notice === "") {
+      noticeTimer.stop()
+    } else {
+      noticeTimer.restart()
+    }
   }
 
   onConnectedChanged: {
     if (root.connected) {
       root.nowMs = Date.now()
+      root.trafficUp = 0
+      root.trafficDown = 0
+      root.trafficDownSeries = []
+      root.trafficUpSeries = []
+      root.startTrafficStream()
       root.fetchExitInfo()
+      root.fetchConnections()
     } else {
+      root.stopTrafficStream()
       root.exitInfo = ({})
       root.healthChecked = false
       root.healthChecking = false
       root.healthDetail = ""
+      root.healthLatencyMs = -1
+      root.trafficUp = 0
+      root.trafficDown = 0
+      root.trafficDownSeries = []
+      root.trafficUpSeries = []
+      root.connections = null
+      root.connectionsLoading = false
+      root.speedTesting = false
+      root.speedError = ""
     }
   }
 
@@ -736,1115 +1129,435 @@ BarWidget {
     bar: root.bar
     owner: root
     open: root.popupOpen
-    contentWidth: popup.fittedContentWidth(Style.space(420))
-    contentHeight: popup.fittedContentHeight(root.page === "edit" ? root.editDesiredHeight : mainColumn.implicitHeight, Style.space(680))
+    centerOnBar: true
+    contentWidth: popup.fittedContentWidth(Style.space(968), Style.space(1060))
+    contentHeight: popup.fittedContentHeight(root.page === "edit" ? root.editDesiredHeight : Style.space(672), Style.space(820))
 
-    // ---- main page
-    Flickable {
-      id: mainFlick
-      visible: root.page === "main"
+    // ============================================================ dashboard view
+    Item {
+      id: mainView
       anchors.fill: parent
-      contentWidth: width
-      contentHeight: mainColumn.implicitHeight
-      clip: true
-      boundsBehavior: Flickable.StopAtBounds
-      interactive: contentHeight > height
+      visible: root.page === "main"
 
-      Column {
-        id: mainColumn
-        width: mainFlick.width
-        spacing: Style.space(12)
+      // ---- top bar
+      Row {
+        id: topBar
+        anchors.top: parent.top
+        anchors.left: parent.left
+        anchors.right: parent.right
+        height: Math.max(headerGlyphText.implicitHeight, headerBrandCol.implicitHeight)
+        spacing: Style.space(10)
 
-        // Connection overview card
-        BorderSurface {
-          width: parent.width
-          height: heroCol.implicitHeight + Style.space(24)
-          color: root.connected ? Style.selectedFillFor(root.popupFg, root.accent)
-            : Style.normalFillFor(root.popupFg, root.accent)
-          borderSpec: Border.controlSpec("normal", root.connected ? root.accent : root.popupFg, root.accent)
-          radius: Style.cornerRadius
+        Text {
+          id: headerGlyphText
+          textFormat: Text.PlainText
+          text: root.headerGlyph
+          color: root.connected ? root.accent : (root.hasError ? root.urgent : root.dim)
+          font.family: Style.font.family
+          font.pixelSize: Style.font.iconLarge
+          anchors.verticalCenter: parent.verticalCenter
+        }
 
-          Column {
-            id: heroCol
-            x: Style.space(12)
-            width: parent.width - Style.space(24)
-            anchors.verticalCenter: parent.verticalCenter
-            spacing: Style.space(10)
+        Column {
+          id: headerBrandCol
+          width: parent.width - headerGlyphText.width - statusBlock.width - 2 * parent.spacing
+          spacing: Style.space(2)
+          anchors.verticalCenter: parent.verticalCenter
 
-            Row {
-              width: parent.width
-              spacing: Style.space(8)
+          Row {
+            width: parent.width
+            spacing: Style.space(7)
 
-              Text {
-                id: headerGlyph
-                textFormat: Text.PlainText
-                text: root.headerGlyph
-                color: root.connected ? root.accent : (root.hasError ? root.urgent : root.dim)
-                font.family: Style.font.family
-                font.pixelSize: Style.font.iconLarge
-                anchors.verticalCenter: parent.verticalCenter
-              }
-
-              Column {
-                width: parent.width - headerGlyph.width - statusChip.width - 2 * parent.spacing
-                spacing: Style.space(1)
-
-                Text {
-                  textFormat: Text.PlainText
-                  text: strings.t("app.name")
-                  color: root.popupFg
-                  font.family: Style.font.family
-                  font.pixelSize: Style.font.title
-                  font.bold: true
-                  width: parent.width
-                  elide: Text.ElideRight
-                }
-
-                Text {
-                  textFormat: Text.PlainText
-                  text: root.headerSubtitle
-                  color: root.dim
-                  font.family: Style.font.family
-                  font.pixelSize: Style.font.caption
-                  width: parent.width
-                  elide: Text.ElideRight
-                }
-              }
-
-              Text {
-                id: statusChip
-                textFormat: Text.PlainText
-                text: root.statusText
-                color: root.statusColor
-                font.family: Style.font.family
-                font.pixelSize: Style.font.bodySmall
-                font.bold: root.connected
-                anchors.verticalCenter: parent.verticalCenter
-              }
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("app.name")
+              color: root.popupFg
+              font.family: Style.font.family
+              font.pixelSize: Style.font.heading
+              font.bold: true
+              anchors.verticalCenter: parent.verticalCenter
             }
 
-            // Live exit details while the tunnel is up.
-            Row {
-              visible: root.connected
-              width: parent.width
-              spacing: Style.space(10)
+            Badge {
+              visible: root.version !== ""
+              text: root.version !== "" ? strings.t("header.version").arg(root.version) : ""
+              tint: root.accent
+              foreground: root.popupFg
+              anchors.verticalCenter: parent.verticalCenter
+            }
 
-              Column {
-                width: (parent.width - 2 * parent.spacing) * 0.33
-                spacing: Style.space(2)
-
-                FormLabel { text: strings.t("stats.exit_ip"); width: parent.width }
-
-                Row {
-                  width: parent.width
-                  spacing: Style.space(2)
-
-                  Text {
-                    textFormat: Text.PlainText
-                    text: root.exitInfoLoading ? "\u2026" : root.exitIpLabel
-                    color: root.popupFg
-                    font.family: Style.font.family
-                    font.pixelSize: Style.font.body
-                    font.bold: true
-                    width: parent.width - refreshIpButton.width - parent.spacing
-                    elide: Text.ElideRight
-                    anchors.verticalCenter: parent.verticalCenter
-                  }
-
-                  Button {
-                    id: refreshIpButton
-                    iconText: root.exitInfoLoading ? "\u{F0772}" : "\u{F0450}"
-                    iconSpinning: root.exitInfoLoading
-                    tooltipText: strings.t("stats.refresh")
-                    foreground: root.popupFg
-                    accent: root.accent
-                    fontSize: Style.font.caption
-                    iconSize: Style.font.caption
-                    horizontalPadding: Style.space(3)
-                    verticalPadding: Style.space(2)
-                    onClicked: root.fetchExitInfo()
-                  }
-                }
-              }
-
-              Column {
-                width: (parent.width - 2 * parent.spacing) * 0.40
-                spacing: Style.space(2)
-
-                FormLabel { text: strings.t("stats.location"); width: parent.width }
-
-                Text {
-                  textFormat: Text.PlainText
-                  text: root.exitLocationLabel
-                  color: root.popupFg
-                  font.family: Style.font.family
-                  font.pixelSize: Style.font.body
-                  width: parent.width
-                  elide: Text.ElideRight
-                }
-
-                Text {
-                  visible: root.exitIspLabel !== ""
-                  textFormat: Text.PlainText
-                  text: root.exitIspLabel
-                  color: root.dim
-                  font.family: Style.font.family
-                  font.pixelSize: Style.font.caption
-                  width: parent.width
-                  elide: Text.ElideRight
-                }
-              }
-
-              Column {
-                width: (parent.width - 2 * parent.spacing) * 0.27
-                spacing: Style.space(2)
-
-                FormLabel { text: strings.t("stats.uptime"); width: parent.width }
-
-                Text {
-                  textFormat: Text.PlainText
-                  text: root.uptimeText
-                  color: root.popupFg
-                  font.family: Style.font.family
-                  font.pixelSize: Style.font.body
-                  width: parent.width
-                  elide: Text.ElideRight
-                }
-
-                Row {
-                  width: parent.width
-                  spacing: Style.space(2)
-
-                  Text {
-                    visible: root.healthLabel !== ""
-                    textFormat: Text.PlainText
-                    text: root.healthLabel
-                    color: root.healthColor
-                    font.family: Style.font.family
-                    font.pixelSize: Style.font.caption
-                    width: parent.width - healthButton.width - parent.spacing
-                    elide: Text.ElideRight
-                    anchors.verticalCenter: parent.verticalCenter
-                  }
-
-                  Button {
-                    id: healthButton
-                    iconText: root.healthChecking ? "\u{F0772}" : "\u{F04C5}"
-                    iconSpinning: root.healthChecking
-                    tooltipText: strings.t("health.check")
-                    foreground: root.healthColor
-                    accent: root.accent
-                    fontSize: Style.font.caption
-                    iconSize: Style.font.caption
-                    horizontalPadding: Style.space(3)
-                    verticalPadding: Style.space(2)
-                    onClicked: root.checkHealth()
-                  }
-                }
-              }
+            Badge {
+              text: root.modeLabel
+              tint: root.connected ? root.accent : root.popupFg
+              foreground: root.popupFg
+              anchors.verticalCenter: parent.verticalCenter
             }
           }
+
+          Text {
+            textFormat: Text.PlainText
+            text: root.headerSubtitle
+            color: root.dim
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+            width: parent.width
+            elide: Text.ElideRight
+          }
         }
+
+        Column {
+          id: statusBlock
+          spacing: Style.space(2)
+          anchors.verticalCenter: parent.verticalCenter
+
+          Row {
+            spacing: Style.space(5)
+            anchors.right: parent.right
+
+            Rectangle {
+              width: Style.space(8)
+              height: width
+              radius: width / 2
+              color: root.connected ? root.accent : (root.hasError ? root.urgent : root.dim)
+              anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              text: root.statusText
+              color: root.statusColor
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+              font.bold: root.connected
+              anchors.verticalCenter: parent.verticalCenter
+            }
+          }
+
+          Text {
+            visible: root.routeName !== ""
+            textFormat: Text.PlainText
+            text: root.routeName
+            color: root.dim
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+            width: Math.min(implicitWidth, Style.space(230))
+            elide: Text.ElideRight
+            horizontalAlignment: Text.AlignRight
+            anchors.right: parent.right
+          }
+        }
+      }
+
+      // ---- notices and errors
+      Column {
+        id: banners
+        anchors.top: topBar.bottom
+        anchors.topMargin: Style.space(8)
+        anchors.left: parent.left
+        anchors.right: parent.right
+        spacing: Style.space(6)
+        height: implicitHeight
 
         ErrorBanner {
           message: root.hasError ? strings.t(Model.errorKey(root.errorCode)) : ""
           detail: root.errorDetail
         }
 
-        // Connect button and routing mode
-        Column {
-          width: parent.width
-          spacing: Style.space(8)
-
-          Button {
-            width: parent.width
-            text: root.toggleLabel
-            iconText: root.toggleIcon
-            iconSpinning: root.toggleBusy
-            iconSize: Style.font.iconLarge
-            fontSize: Style.font.subtitle
-            horizontalPadding: Style.space(12)
-            verticalPadding: Style.space(8)
-            selected: true
-            focusable: true
-            foreground: root.popupFg
-            accent: root.accent
-            onClicked: root.toggleConnection()
-          }
-
-          Row {
-            width: parent.width
-            spacing: Style.space(8)
-
-            Button {
-              width: (parent.width - parent.spacing) / 2
-              text: strings.t("mode.tun")
-              iconText: Model.GLYPHS.tun
-              selected: root.routeMode === "tun"
-              bordered: true
-              focusable: true
-              foreground: root.popupFg
-              accent: root.accent
-              fontSize: Style.font.bodySmall
-              iconSize: Style.font.bodySmall
-              horizontalPadding: Style.space(8)
-              verticalPadding: Style.space(6)
-              onClicked: root.setMode("tun")
-            }
-
-            Button {
-              width: (parent.width - parent.spacing) / 2
-              text: strings.t("mode.proxy")
-              iconText: Model.GLYPHS.proxy
-              selected: root.routeMode === "proxy"
-              bordered: true
-              focusable: true
-              foreground: root.popupFg
-              accent: root.accent
-              fontSize: Style.font.bodySmall
-              iconSize: Style.font.bodySmall
-              horizontalPadding: Style.space(8)
-              verticalPadding: Style.space(6)
-              onClicked: root.setMode("proxy")
-            }
-          }
-
-          Row {
-            width: parent.width
-            spacing: Style.space(8)
-
-            Button {
-              width: (parent.width - parent.spacing) / 2
-              text: root.busyKind === "proxy-connect" ? strings.t("connect.connecting") : strings.t("action.proxy_connect")
-              iconText: root.busyKind === "proxy-connect" ? "\u{F0772}" : Model.GLYPHS.proxy
-              iconSpinning: root.busyKind === "proxy-connect"
-              selected: root.connected && root.runState.mode === "proxy"
-              bordered: true
-              focusable: true
-              foreground: root.popupFg
-              accent: root.accent
-              fontSize: Style.font.bodySmall
-              iconSize: Style.font.bodySmall
-              horizontalPadding: Style.space(8)
-              verticalPadding: Style.space(6)
-              onClicked: root.connectProxy()
-            }
-
-            Button {
-              width: (parent.width - parent.spacing) / 2
-              text: root.busyKind === "ip-change" ? strings.t("action.ip_changing") : strings.t("action.ip_change")
-              iconText: root.busyKind === "ip-change" ? "\u{F0772}" : "\u{F0450}"
-              iconSpinning: root.busyKind === "ip-change"
-              bordered: true
-              focusable: true
-              foreground: root.popupFg
-              accent: root.accent
-              fontSize: Style.font.bodySmall
-              iconSize: Style.font.bodySmall
-              horizontalPadding: Style.space(8)
-              verticalPadding: Style.space(6)
-              onClicked: root.changeIp()
-            }
-          }
-
-          Text {
-            textFormat: Text.PlainText
-            text: root.routeMode === "proxy" ? strings.t("mode.proxy_desc") : strings.t("mode.tun_desc")
-            color: root.dim
-            font.family: Style.font.family
-            font.pixelSize: Style.font.caption
-            width: parent.width
-            wrapMode: Text.WordWrap
-          }
-        }
-
-        // Two-hop chain: the selected server is the first hop, this dropdown
-        // picks the second hop (the exit). TUN and proxy modes both chain.
         BorderSurface {
-          visible: root.profiles.length >= 1
+          visible: root.noticeText !== ""
           width: parent.width
-          height: chainCol.implicitHeight + Style.space(20)
-          color: Style.normalFillFor(root.popupFg, root.accent)
-          borderSpec: Border.controlSpec("normal", root.popupFg, root.accent)
+          height: noticeRow.implicitHeight + Style.space(12)
+          color: Style.selectedFillFor(root.popupFg, root.accent)
+          borderSpec: Border.controlSpec("selected", root.accent, root.accent)
           radius: Style.cornerRadius
 
-          Column {
-            id: chainCol
-            x: Style.space(10)
-            width: parent.width - Style.space(20)
+          Row {
+            id: noticeRow
+            anchors.left: parent.left
+            anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
-            spacing: Style.space(6)
-
-            Row {
-              width: parent.width
-              spacing: Style.space(6)
-
-              Text {
-                id: chainIcon
-                textFormat: Text.PlainText
-                text: "\u{F0339}"
-                color: root.chainActive ? root.accent : root.popupFg
-                font.family: Style.font.family
-                font.pixelSize: Style.font.body
-                anchors.verticalCenter: parent.verticalCenter
-              }
-
-              Text {
-                textFormat: Text.PlainText
-                text: strings.t("chain.title")
-                color: root.popupFg
-                font.family: Style.font.family
-                font.pixelSize: Style.font.body
-                font.bold: true
-                width: parent.width - chainIcon.width - parent.spacing
-                elide: Text.ElideRight
-                anchors.verticalCenter: parent.verticalCenter
-              }
-            }
-
-            FormLabel {
-              text: strings.t("chain.second")
-              width: parent.width
-            }
-
-            BoundDropdown {
-              width: parent.width
-              showLabel: false
-              modelValue: root.chainProfileId
-              options: root.chainOptions
-              foreground: root.popupFg
-              background: Commons.Color.popups.background
-              popupBorder: Commons.Color.popups.border
-              accent: root.accent
-              fontFamily: Style.font.family
-              onChanged: function (value) { root.setChain(value) }
-            }
-
-            Button {
-              width: parent.width
-              text: root.busyKind === "clipboard-chain" ? strings.t("status.working") : strings.t("chain.clipboard")
-              iconText: root.busyKind === "clipboard-chain" ? "\u{F0772}" : "\u{F0192}"
-              iconSpinning: root.busyKind === "clipboard-chain"
-              bordered: true
-              focusable: true
-              foreground: root.popupFg
-              accent: root.accent
-              fontSize: Style.font.bodySmall
-              iconSize: Style.font.bodySmall
-              horizontalPadding: Style.space(8)
-              verticalPadding: Style.space(6)
-              tooltipText: strings.t("chain.clipboard_tip")
-              onClicked: root.chainFromClipboard()
-            }
-
-            Text {
-              textFormat: Text.PlainText
-              text: root.chainActive
-                ? strings.t("chain.active_desc").arg(root.activeProfile.name).arg(root.chainProfile.name)
-                : strings.t("chain.desc")
-              color: root.chainActive ? root.accent : root.dim
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-              width: parent.width
-              wrapMode: Text.WordWrap
-            }
-          }
-        }
-
-        // One-time engine setup (install or TUN capability)
-        BorderSurface {
-          visible: root.engineNeedsSetup
-          width: parent.width
-          height: setupCol.implicitHeight + Style.space(20)
-          color: Style.normalFillFor(root.popupFg, root.accent)
-          borderSpec: Border.controlSpec("normal", root.popupFg, root.accent)
-          radius: Style.cornerRadius
-
-          Column {
-            id: setupCol
-            x: Style.space(10)
-            width: parent.width - Style.space(20)
-            anchors.verticalCenter: parent.verticalCenter
+            anchors.leftMargin: Style.space(10)
+            anchors.rightMargin: Style.space(10)
             spacing: Style.space(6)
 
             Text {
               textFormat: Text.PlainText
-              text: strings.t("setup.title")
-              color: root.popupFg
+              text: "\u{F04C5}"
+              color: root.accent
               font.family: Style.font.family
-              font.pixelSize: Style.font.body
-              font.bold: true
-            }
-
-            Text {
-              textFormat: Text.PlainText
-              text: root.needsInstall ? strings.t("setup.engine_missing") : strings.t("setup.cap_missing")
-              color: root.dim
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-              width: parent.width
-              wrapMode: Text.WordWrap
-            }
-
-            Button {
-              visible: root.needsInstall
-              text: root.busyKind === "setup-install" ? strings.t("setup.installing") : strings.t("setup.install")
-              iconText: root.busyKind === "setup-install" ? "\u{F0772}" : ""
-              iconSpinning: root.busyKind === "setup-install"
-              selected: true
-              focusable: true
-              foreground: root.popupFg
-              accent: root.accent
-              fontSize: Style.font.bodySmall
-              iconSize: Style.font.bodySmall
-              horizontalPadding: Style.space(10)
-              verticalPadding: Style.space(5)
-              onClicked: root.installEngine()
-            }
-
-            Button {
-              visible: root.needsCap && !root.needsInstall
-              text: root.busyKind === "setup-cap" ? strings.t("setup.granting") : strings.t("setup.grant")
-              iconText: root.busyKind === "setup-cap" ? "\u{F0772}" : "\u{F0BC4}"
-              iconSpinning: root.busyKind === "setup-cap"
-              selected: true
-              focusable: true
-              foreground: root.popupFg
-              accent: root.accent
-              fontSize: Style.font.bodySmall
-              iconSize: Style.font.bodySmall
-              horizontalPadding: Style.space(10)
-              verticalPadding: Style.space(5)
-              onClicked: root.grantTun()
-            }
-          }
-        }
-
-        Text {
-          visible: root.notice !== ""
-          textFormat: Text.PlainText
-          text: root.notice !== ""
-            ? (root.noticeCount >= 0 ? strings.t(root.notice).arg(root.noticeCount) : strings.t(root.notice))
-            : ""
-          color: root.accent
-          font.family: Style.font.family
-          font.pixelSize: Style.font.bodySmall
-          width: parent.width
-          wrapMode: Text.WordWrap
-        }
-
-        // Servers header
-        Row {
-          width: parent.width
-          spacing: Style.space(6)
-
-          Item {
-            width: parent.width - testAllButton.width - manualButton.width - 2 * parent.spacing
-            height: manualButton.implicitHeight
-
-            Row {
+              font.pixelSize: Style.font.bodySmall
               anchors.verticalCenter: parent.verticalCenter
-              spacing: Style.space(6)
-
-              Text {
-                id: serversTitle
-                textFormat: Text.PlainText
-                text: strings.t("servers.title")
-                color: root.popupFg
-                font.family: Style.font.family
-                font.pixelSize: Style.font.subtitle
-                font.bold: true
-              }
-
-              Text {
-                textFormat: Text.PlainText
-                text: root.profiles.length > 0
-                  ? strings.tn("servers.count", root.profiles.length).arg(Commons.I18n.formatNumber(root.profiles.length))
-                  : ""
-                color: root.dim
-                font.family: Style.font.family
-                font.pixelSize: Style.font.caption
-                anchors.verticalCenter: serversTitle.verticalCenter
-              }
             }
-          }
-
-          Button {
-            id: testAllButton
-            iconText: root.testAllBusy ? "\u{F0772}" : "\u{F04C5}"
-            iconSpinning: root.testAllBusy
-            tooltipText: strings.t("servers.test_all")
-            bordered: true
-            focusable: true
-            foreground: root.popupFg
-            accent: root.accent
-            fontSize: Style.font.bodySmall
-            iconSize: Style.font.bodySmall
-            horizontalPadding: Style.space(8)
-            verticalPadding: Style.space(5)
-            onClicked: root.testAllProfiles()
-          }
-
-          Button {
-            id: manualButton
-            text: strings.t("servers.add_manual")
-            iconText: "\u{F0415}"
-            bordered: true
-            focusable: true
-            foreground: root.popupFg
-            accent: root.accent
-            fontSize: Style.font.bodySmall
-            iconSize: Style.font.bodySmall
-            horizontalPadding: Style.space(8)
-            verticalPadding: Style.space(5)
-            onClicked: root.openNewProfile()
-          }
-        }
-
-        // Search / filter servers
-        Row {
-          visible: root.profiles.length >= 2
-          width: parent.width
-          spacing: Style.space(6)
-
-          TextField {
-            id: searchField
-            width: parent.width - (clearSearchButton.visible ? clearSearchButton.width + parent.spacing : 0)
-            foreground: root.popupFg
-            accent: root.accent
-            placeholderText: strings.t("servers.search")
-            maximumLength: 64
-            onTextEdited: root.searchQuery = text
-          }
-
-          Button {
-            id: clearSearchButton
-            visible: root.searching
-            text: strings.t("servers.clear_search")
-            bordered: true
-            focusable: true
-            foreground: root.popupFg
-            accent: root.accent
-            fontSize: Style.font.bodySmall
-            horizontalPadding: Style.space(8)
-            verticalPadding: Style.space(5)
-            onClicked: {
-              searchField.text = ""
-              root.searchQuery = ""
-            }
-          }
-        }
-
-        // Empty state
-        BorderSurface {
-          visible: root.profiles.length === 0
-          width: parent.width
-          height: emptyCol.implicitHeight + Style.space(24)
-          color: Style.normalFillFor(root.popupFg, root.accent)
-          borderSpec: Border.controlSpec("normal", root.popupFg, root.accent)
-          radius: Style.cornerRadius
-
-          Column {
-            id: emptyCol
-            x: Style.space(12)
-            width: parent.width - Style.space(24)
-            anchors.verticalCenter: parent.verticalCenter
-            spacing: Style.space(4)
 
             Text {
               textFormat: Text.PlainText
-              text: strings.t("servers.empty_title")
+              text: root.noticeText
               color: root.popupFg
               font.family: Style.font.family
-              font.pixelSize: Style.font.body
-              font.bold: true
-            }
-
-            Text {
-              textFormat: Text.PlainText
-              text: strings.t("servers.empty_body")
-              color: root.dim
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-              width: parent.width
-              wrapMode: Text.WordWrap
+              font.pixelSize: Style.font.bodySmall
+              width: parent.width - parent.children[0].width - parent.spacing
+              elide: Text.ElideRight
+              anchors.verticalCenter: parent.verticalCenter
             }
           }
         }
+      }
 
-        // No search results
-        BorderSurface {
-          visible: root.profiles.length > 0 && root.filteredProfiles.length === 0
-          width: parent.width
-          height: noMatchText.implicitHeight + Style.space(20)
-          color: Style.normalFillFor(root.popupFg, root.accent)
-          borderSpec: Border.controlSpec("normal", root.popupFg, root.accent)
-          radius: Style.cornerRadius
+      // ---- sidebar + content
+      Row {
+        id: bodyRow
+        anchors.top: banners.bottom
+        anchors.topMargin: Style.space(10)
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        spacing: Style.space(11)
 
-          Text {
-            id: noMatchText
-            x: Style.space(12)
-            width: parent.width - Style.space(24)
-            anchors.verticalCenter: parent.verticalCenter
-            textFormat: Text.PlainText
-            text: strings.t("servers.no_match")
-            color: root.dim
-            font.family: Style.font.family
-            font.pixelSize: Style.font.caption
-            wrapMode: Text.WordWrap
-          }
-        }
+        // sidebar
+        Item {
+          id: sidebar
+          width: Style.space(172)
+          height: parent.height
 
-        // Server rows
-        Repeater {
-          model: root.filteredProfiles
+          Column {
+            id: navCol
+            anchors.top: parent.top
+            anchors.left: parent.left
+            anchors.right: parent.right
+            spacing: Style.space(3)
 
-          delegate: Column {
-            id: rowWrap
-            required property var modelData
-            readonly property string profId: modelData.id
-            readonly property bool isActive: modelData.id === root.activeProfileId
-            readonly property bool isChain: root.chainActive && modelData.id === root.chainProfileId
-            readonly property bool isConnected: root.connected
-              && (root.runState.profile_id === modelData.id || root.runState.chain_profile_id === modelData.id)
-
-            width: parent ? parent.width : 0
-            spacing: Style.space(4)
-
-            BorderSurface {
-              width: parent.width
-              height: rowContent.height + Style.space(12)
-              color: rowMouse.containsMouse ? Style.hoverFillFor(root.popupFg, root.accent)
-                : rowWrap.isConnected ? Style.selectedFillFor(root.popupFg, root.accent)
-                : rowWrap.isActive || rowWrap.isChain ? Style.normalFillFor(root.popupFg, root.accent)
-                : "transparent"
-              borderSpec: (rowWrap.isActive || rowWrap.isChain || rowMouse.containsMouse)
-                ? Border.controlSpec("normal", root.popupFg, root.accent)
-                : Border.none()
-              radius: Style.cornerRadius
-
-              MouseArea {
-                id: rowMouse
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onClicked: root.selectProfile(rowWrap.profId)
-              }
-
-              Item {
-                id: rowContent
-                anchors.left: parent.left
-                anchors.leftMargin: Style.space(10)
-                anchors.right: parent.right
-                anchors.rightMargin: Style.space(6)
-                anchors.verticalCenter: parent.verticalCenter
-                height: implicitHeight
-                implicitHeight: Math.max(textCol.implicitHeight, rowButtons.implicitHeight, Style.space(30))
-
-                Rectangle {
-                  id: rowDot
-                  width: Style.space(8)
-                  height: width
-                  radius: width / 2
-                  anchors.verticalCenter: parent.verticalCenter
-                  color: rowWrap.isConnected ? root.accent : (rowWrap.isActive || rowWrap.isChain ? root.dim : "transparent")
-                  border.color: rowWrap.isActive || rowWrap.isChain || rowWrap.isConnected ? root.accent : root.dim
-                  border.width: 1
-                }
-
-                Column {
-                  id: textCol
-                  anchors.left: rowDot.right
-                  anchors.leftMargin: Style.space(8)
-                  anchors.right: rowButtons.left
-                  anchors.rightMargin: Style.space(4)
-                  anchors.verticalCenter: parent.verticalCenter
-                  spacing: Style.space(1)
-
-                  Text {
-                    textFormat: Text.PlainText
-                    text: rowWrap.modelData.name
-                    color: root.popupFg
-                    font.family: Style.font.family
-                    font.pixelSize: Style.font.body
-                    font.bold: rowWrap.isActive || rowWrap.isChain
-                    width: parent.width
-                    elide: Text.ElideRight
-                  }
-
-                  Text {
-                    textFormat: Text.PlainText
-                    text: {
-                      var parts = [Model.profileSubtitle(rowWrap.modelData)]
-                      if (root.chainActive) {
-                        if (rowWrap.isChain) parts.push(strings.t("chain.second_tag"))
-                        else if (rowWrap.isActive) parts.push(strings.t("chain.first_tag"))
-                      }
-                      if (rowWrap.isConnected) parts.push(strings.t("servers.connected"))
-                      return parts.join(" \u00B7 ")
-                    }
-                    color: rowWrap.isConnected ? root.accent : root.dim
-                    font.family: Style.font.family
-                    font.pixelSize: Style.font.caption
-                    width: parent.width
-                    elide: Text.ElideRight
-                  }
-                }
-
-                Row {
-                  id: rowButtons
-                  anchors.right: parent.right
-                  anchors.verticalCenter: parent.verticalCenter
-                  spacing: Style.space(2)
-
-                  Button {
-                    text: rowWrap.modelData.favorite === true ? "\u2605" : "\u2606"
-                    tooltipText: rowWrap.modelData.favorite === true
-                      ? strings.t("servers.unfavorite").arg(rowWrap.modelData.name)
-                      : strings.t("servers.favorite").arg(rowWrap.modelData.name)
-                    foreground: rowWrap.modelData.favorite === true ? root.accent : root.dim
-                    accent: root.accent
-                    fontSize: Style.font.body
-                    iconSize: Style.font.body
-                    horizontalPadding: Style.space(4)
-                    verticalPadding: Style.space(4)
-                    onClicked: root.toggleFavorite(rowWrap.profId)
-                  }
-
-                  Button {
-                    text: root.latencyLabel(rowWrap.profId)
-                    iconText: root.testingId === rowWrap.profId ? "\u{F0772}" : "\u{F04C5}"
-                    iconSpinning: root.testingId === rowWrap.profId
-                    tooltipText: strings.t("servers.test")
-                    foreground: root.latencyColor(rowWrap.profId)
-                    accent: root.accent
-                    fontSize: Style.font.caption
-                    iconSize: Style.font.caption
-                    horizontalPadding: Style.space(4)
-                    verticalPadding: Style.space(4)
-                    onClicked: root.testProfile(rowWrap.profId)
-                  }
-
-                  Button {
-                    iconText: "\u{F0192}"
-                    tooltipText: strings.t("servers.copy_link").arg(rowWrap.modelData.name)
-                    foreground: root.popupFg
-                    accent: root.accent
-                    fontSize: Style.font.body
-                    iconSize: Style.font.body
-                    horizontalPadding: Style.space(4)
-                    verticalPadding: Style.space(4)
-                    onClicked: root.copyShareLink(rowWrap.profId)
-                  }
-
-                  Button {
-                    iconText: "\u{F03EB}"
-                    tooltipText: strings.t("servers.edit").arg(rowWrap.modelData.name)
-                    foreground: root.popupFg
-                    accent: root.accent
-                    fontSize: Style.font.body
-                    iconSize: Style.font.body
-                    horizontalPadding: Style.space(4)
-                    verticalPadding: Style.space(4)
-                    onClicked: root.openEditProfile(rowWrap.modelData)
-                  }
-
-                  Button {
-                    iconText: "\u{F01B4}"
-                    tooltipText: strings.t("servers.delete").arg(rowWrap.modelData.name)
-                    foreground: root.popupFg
-                    accent: root.accent
-                    fontSize: Style.font.body
-                    iconSize: Style.font.body
-                    horizontalPadding: Style.space(4)
-                    verticalPadding: Style.space(4)
-                    onClicked: {
-                      if (root.deleteConfirmId === rowWrap.profId) root.deleteConfirmId = ""
-                      else root.deleteConfirmId = rowWrap.profId
-                    }
-                  }
-                }
-              }
+            NavItem {
+              text: strings.t("nav.dashboard")
+              iconText: "\u{F0450}"
+              selected: root.pageTab === "dashboard"
+              foreground: root.popupFg
+              accent: root.accent
+              onClicked: root.gotoTab("dashboard")
             }
 
-            // Inline delete confirmation
-            BorderSurface {
-              visible: root.deleteConfirmId === rowWrap.profId
-              width: parent.width
-              height: confirmRow.implicitHeight + Style.space(12)
-              color: Style.normalFillFor(root.urgent, root.urgent)
-              borderSpec: Border.controlSpec("normal", root.urgent, root.urgent)
-              radius: Style.cornerRadius
+            NavItem {
+              text: strings.t("nav.servers")
+              iconText: "\u{F0BC4}"
+              badge: String(root.profiles.length)
+              selected: root.pageTab === "servers"
+              foreground: root.popupFg
+              accent: root.accent
+              onClicked: root.gotoTab("servers")
+            }
+
+            NavItem {
+              text: strings.t("nav.chain")
+              iconText: "\u{F0192}"
+              badge: root.chainActive ? "2" : ""
+              selected: root.pageTab === "chain"
+              foreground: root.popupFg
+              accent: root.accent
+              onClicked: root.gotoTab("chain")
+            }
+
+            NavItem {
+              text: strings.t("nav.import")
+              iconText: "\u{F0E2E}"
+              selected: root.pageTab === "import"
+              foreground: root.popupFg
+              accent: root.accent
+              onClicked: root.gotoTab("import")
+            }
+
+            NavItem {
+              text: strings.t("nav.tools")
+              iconText: "\u{F04C5}"
+              selected: root.pageTab === "tools"
+              foreground: root.popupFg
+              accent: root.accent
+              onClicked: root.gotoTab("tools")
+            }
+
+            NavItem {
+              text: strings.t("nav.settings")
+              iconText: "\u{F012C}"
+              selected: root.pageTab === "settings"
+              foreground: root.popupFg
+              accent: root.accent
+              onClicked: root.gotoTab("settings")
+            }
+
+            NavItem {
+              text: strings.t("nav.logs")
+              iconText: "\u{F0F4}"
+              selected: root.pageTab === "logs"
+              foreground: root.popupFg
+              accent: root.accent
+              onClicked: root.gotoTab("logs")
+            }
+          }
+
+          // sidebar footer: live connection summary
+          BorderSurface {
+            anchors.bottom: parent.bottom
+            anchors.left: parent.left
+            anchors.right: parent.right
+            height: sideFoot.implicitHeight + Style.space(20)
+            padding: Style.space(10)
+            color: root.connected ? Style.selectedFillFor(root.popupFg, root.accent)
+              : Style.normalFillFor(root.popupFg, root.accent)
+            borderSpec: Border.controlSpec(root.connected ? "selected" : "normal", root.popupFg, root.accent)
+            radius: Style.cornerRadius
+
+            Column {
+              id: sideFoot
+              x: Style.space(10)
+              y: Style.space(10)
+              width: parent.width - Style.space(20)
+              spacing: Style.space(3)
 
               Row {
-                id: confirmRow
-                x: Style.space(10)
-                width: parent.width - Style.space(20)
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: Style.space(6)
+                width: parent.width
+                spacing: Style.space(5)
+
+                Rectangle {
+                  width: Style.space(7)
+                  height: width
+                  radius: width / 2
+                  color: root.connected ? root.accent : root.dim
+                  anchors.verticalCenter: parent.verticalCenter
+                }
 
                 Text {
                   textFormat: Text.PlainText
-                  text: strings.t("servers.delete_confirm").arg(rowWrap.modelData.name)
-                  color: root.urgent
+                  text: root.connected ? strings.t("status.connected") : strings.t("status.disconnected")
+                  color: root.connected ? root.popupFg : root.dim
                   font.family: Style.font.family
-                  font.pixelSize: Style.font.bodySmall
-                  width: parent.width - confirmCancel.width - confirmDelete.width - 2 * parent.spacing
-                  elide: Text.ElideRight
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
                   anchors.verticalCenter: parent.verticalCenter
                 }
-
-                Button {
-                  id: confirmCancel
-                  text: strings.t("servers.cancel")
-                  foreground: root.popupFg
-                  accent: root.accent
-                  fontSize: Style.font.caption
-                  horizontalPadding: Style.space(8)
-                  verticalPadding: Style.space(4)
-                  anchors.verticalCenter: parent.verticalCenter
-                  onClicked: root.deleteConfirmId = ""
-                }
-
-                Button {
-                  id: confirmDelete
-                  text: root.busyKind === "delete-profile" ? strings.t("status.working") : strings.t("servers.confirm_delete")
-                  selected: true
-                  foreground: root.urgent
-                  accent: root.urgent
-                  fontSize: Style.font.caption
-                  horizontalPadding: Style.space(8)
-                  verticalPadding: Style.space(4)
-                  anchors.verticalCenter: parent.verticalCenter
-                  onClicked: root.deleteProfile(rowWrap.profId)
-                }
-              }
-            }
-          }
-        }
-
-        // Share-link import
-        Column {
-          width: parent.width
-          spacing: Style.space(4)
-
-          Row {
-            width: parent.width
-            spacing: Style.space(6)
-
-            TextField {
-              id: linkField
-              width: parent.width - pasteButton.width - addButton.width - 2 * parent.spacing
-              foreground: root.popupFg
-              accent: root.accent
-              placeholderText: strings.t("link.placeholder")
-              maximumLength: 8192
-              onTextEdited: root.notice = ""
-              onAccepted: root.addLink()
-            }
-
-            Button {
-              id: pasteButton
-              text: root.busyKind === "clipboard-connect" ? strings.t("status.working") : strings.t("link.clipboard")
-              iconText: root.busyKind === "clipboard-connect" ? "\u{F0772}" : "\u{F0192}"
-              iconSpinning: root.busyKind === "clipboard-connect"
-              bordered: true
-              focusable: true
-              foreground: root.popupFg
-              accent: root.accent
-              fontSize: Style.font.bodySmall
-              iconSize: Style.font.bodySmall
-              horizontalPadding: Style.space(8)
-              verticalPadding: Style.space(6)
-              onClicked: root.clipboardProxyConnect()
-            }
-
-            Button {
-              id: addButton
-              text: root.busyKind === "add-link" ? strings.t("status.working") : strings.t("link.add")
-              iconText: root.busyKind === "add-link" ? "\u{F0772}" : "\u{F0415}"
-              iconSpinning: root.busyKind === "add-link"
-              selected: true
-              focusable: true
-              foreground: root.popupFg
-              accent: root.accent
-              fontSize: Style.font.bodySmall
-              iconSize: Style.font.bodySmall
-              horizontalPadding: Style.space(10)
-              verticalPadding: Style.space(6)
-              onClicked: root.addLink()
-            }
-          }
-
-          Text {
-            textFormat: Text.PlainText
-            text: strings.t("link.hint")
-            color: root.dim
-            font.family: Style.font.family
-            font.pixelSize: Style.font.caption
-            width: parent.width
-            wrapMode: Text.WordWrap
-          }
-
-          FormLabel {
-            text: strings.t("sub.title")
-            width: parent.width
-          }
-
-          Row {
-            width: parent.width
-            spacing: Style.space(6)
-
-            TextField {
-              id: subField
-              width: parent.width - subButton.width - parent.spacing
-              foreground: root.popupFg
-              accent: root.accent
-              placeholderText: strings.t("sub.placeholder")
-              maximumLength: 2048
-              onTextEdited: root.notice = ""
-              onAccepted: root.addSubscription()
-            }
-
-            Button {
-              id: subButton
-              text: root.busyKind === "import-sub" ? strings.t("status.working") : strings.t("sub.add")
-              iconText: root.busyKind === "import-sub" ? "\u{F0772}" : "\u{F0E2E}"
-              iconSpinning: root.busyKind === "import-sub"
-              bordered: true
-              focusable: true
-              foreground: root.popupFg
-              accent: root.accent
-              fontSize: Style.font.bodySmall
-              iconSize: Style.font.bodySmall
-              horizontalPadding: Style.space(8)
-              verticalPadding: Style.space(6)
-              onClicked: root.addSubscription()
-            }
-          }
-
-          Text {
-            textFormat: Text.PlainText
-            text: strings.t("sub.hint")
-            color: root.dim
-            font.family: Style.font.family
-            font.pixelSize: Style.font.caption
-            width: parent.width
-            wrapMode: Text.WordWrap
-          }
-        }
-
-        // Settings (collapsible)
-        Column {
-          width: parent.width
-          spacing: Style.space(8)
-
-          Button {
-            width: parent.width
-            text: strings.t("settings.title")
-            iconText: root.showSettings ? "\u{F0143}" : "\u{F0140}"
-            leftAlign: true
-            bordered: true
-            focusable: true
-            foreground: root.popupFg
-            accent: root.accent
-            fontSize: Style.font.bodySmall
-            iconSize: Style.font.bodySmall
-            horizontalPadding: Style.space(10)
-            verticalPadding: Style.space(6)
-            onClicked: root.showSettings = !root.showSettings
-          }
-
-          Column {
-            visible: root.showSettings
-            width: parent.width
-            spacing: Style.space(10)
-
-            FormSwitch {
-              label: strings.t("settings.auto_connect")
-              description: strings.t("settings.auto_connect_desc")
-              checked: root.appSettings.auto_connect === true
-              onToggled: root.setAutoConnect(!root.appSettings.auto_connect)
-            }
-
-            FormSwitch {
-              label: strings.t("settings.auto_failover")
-              description: strings.t("settings.auto_failover_desc")
-              checked: root.appSettings.auto_failover === true
-              onToggled: root.setAutoFailover(!root.appSettings.auto_failover)
-            }
-
-            Column {
-              width: parent.width
-              spacing: Style.space(4)
-
-              FormLabel { text: strings.t("settings.rotate"); width: parent.width }
-
-              BoundDropdown {
-                width: parent.width
-                showLabel: false
-                modelValue: String(root.appSettings.rotate_minutes || 0)
-                options: root.rotateOptions
-                foreground: root.popupFg
-                background: Commons.Color.popups.background
-                popupBorder: Commons.Color.popups.border
-                accent: root.accent
-                fontFamily: Style.font.family
-                onChanged: function (value) { root.setRotateMinutes(value) }
               }
 
               Text {
                 textFormat: Text.PlainText
-                text: strings.t("settings.rotate_desc")
+                text: root.connected ? root.connectedName : (root.routeName !== "" ? root.routeName : strings.t("dash.route_none"))
                 color: root.dim
                 font.family: Style.font.family
                 font.pixelSize: Style.font.caption
                 width: parent.width
-                wrapMode: Text.WordWrap
+                elide: Text.ElideRight
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                text: root.engineInfo.installed
+                  ? (root.engineInfo.version !== ""
+                    ? "sing-box " + root.engineInfo.version.replace(/^sing-box\s+(version\s+)?/, "")
+                    : "sing-box")
+                  : strings.t("engine.not_installed")
+                color: root.engineInfo.installed ? root.dim : root.urgent
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                width: parent.width
+                elide: Text.ElideRight
               }
             }
+          }
+        }
 
-            Row {
-              width: parent.width
-              spacing: Style.space(8)
+        Rectangle {
+          width: 1
+          height: parent.height
+          color: Style.normalBorderFor(root.popupFg, root.accent)
+        }
 
-              Column {
-                width: parent.width - portApply.width - parent.spacing
-                spacing: Style.space(4)
+        // content pane
+        Item {
+          width: parent.width - sidebar.width - 1 - 2 * parent.spacing
+          height: parent.height
 
-                FormLabel { text: strings.t("settings.port"); width: parent.width }
+          Row {
+            id: pageTitleRow
+            anchors.top: parent.top
+            anchors.left: parent.left
+            anchors.right: parent.right
+            spacing: Style.space(8)
 
-                TextField {
-                  id: portSettingField
-                  width: parent.width
-                  foreground: root.popupFg
-                  accent: root.accent
-                  inputMethodHints: Qt.ImhDigitsOnly
-                  validator: IntValidator { bottom: 1024; top: 65535 }
-                  onTextEdited: root.portDirty = true
-                  onAccepted: root.applyPort()
-                }
-              }
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t(root.tabTitleKey)
+              color: root.popupFg
+              font.family: Style.font.family
+              font.pixelSize: Style.font.subtitle
+              font.bold: true
+              anchors.verticalCenter: parent.verticalCenter
+            }
 
-              Button {
-                id: portApply
-                text: strings.t("settings.apply")
-                selected: true
-                foreground: root.popupFg
-                accent: root.accent
-                fontSize: Style.font.bodySmall
-                horizontalPadding: Style.space(10)
-                verticalPadding: Style.space(6)
-                anchors.verticalCenter: parent.verticalCenter
-                onClicked: root.applyPort()
-              }
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t(root.tabSubtitleKey)
+              color: root.dim
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              width: parent.width - parent.children[0].width - parent.spacing
+              elide: Text.ElideRight
+              anchors.verticalCenter: parent.verticalCenter
+            }
+          }
+
+          Item {
+            id: pageHost
+            anchors.top: pageTitleRow.bottom
+            anchors.topMargin: Style.space(8)
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+
+            PageDashboard {
+              anchors.fill: parent
+              visible: root.pageTab === "dashboard"
+              controller: root
+            }
+
+            PageServers {
+              anchors.fill: parent
+              visible: root.pageTab === "servers"
+              controller: root
+            }
+
+            PageChain {
+              anchors.fill: parent
+              visible: root.pageTab === "chain"
+              controller: root
+            }
+
+            PageImport {
+              anchors.fill: parent
+              visible: root.pageTab === "import"
+              controller: root
+            }
+
+            PageTools {
+              anchors.fill: parent
+              visible: root.pageTab === "tools"
+              controller: root
+            }
+
+            PageSettings {
+              id: settingsPage
+              anchors.fill: parent
+              visible: root.pageTab === "settings"
+              controller: root
+            }
+
+            PageLogs {
+              id: logsPage
+              anchors.fill: parent
+              visible: root.pageTab === "logs"
+              controller: root
             }
           }
         }
       }
     }
 
-    // ---- editor page
+    // ============================================================ editor view
     Item {
       id: editorView
       visible: root.page === "edit"
@@ -2045,6 +1758,8 @@ BarWidget {
 
   Process {
     id: testProc
+    property string currentId: ""
+    property bool resultReceived: false
     command: []
     running: false
 
@@ -2054,9 +1769,14 @@ BarWidget {
     }
 
     onExited: function (exitCode) {
-      root.testingId = ""
+      var finishedId = testProc.currentId
+      testProc.currentId = ""
       testWatchdog.stop()
+      if (finishedId !== "" && !testProc.resultReceived && root.latencies[finishedId] === undefined)
+        root.setLatency(finishedId, { error: "test_failed" })
+      if (root.testingId === finishedId) root.testingId = ""
       if (root.testQueue && root.testQueue.length > 0) root.startNextTest()
+      else if (root.testingId === "") root.pingingAll = false
     }
   }
 
@@ -2089,6 +1809,125 @@ BarWidget {
     onExited: function (exitCode) {
       root.healthChecking = false
       checkWatchdog.stop()
+    }
+  }
+
+  Process {
+    id: trafficProc
+    command: [root.pythonPath, "-E", "-s", root.scriptPath, "traffic-stream"]
+    running: false
+
+    stdout: SplitParser {
+      onRead: function (data) { root.handleTrafficLine(data) }
+    }
+
+    onExited: function (exitCode) {
+      if (root.connected) trafficRestartTimer.restart()
+    }
+  }
+
+  Process {
+    id: connectionsProc
+    command: [root.pythonPath, "-E", "-s", root.scriptPath, "connections"]
+    running: false
+
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.handleConnectionsOutput(text)
+    }
+
+    onExited: function (exitCode) {
+      root.connectionsLoading = false
+      connectionsWatchdog.stop()
+    }
+  }
+
+  Process {
+    id: speedProc
+    command: [root.pythonPath, "-E", "-s", root.scriptPath, "speed-test"]
+    running: false
+
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.handleSpeedOutput(text)
+    }
+
+    onExited: function (exitCode) {
+      root.speedTesting = false
+      speedWatchdog.stop()
+    }
+  }
+
+  Process {
+    id: diagnosticsProc
+    command: [root.pythonPath, "-E", "-s", root.scriptPath, "diagnostics"]
+    running: false
+
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.handleDiagnosticsOutput(text)
+    }
+
+    onExited: function (exitCode) {
+      root.diagnosticsLoading = false
+      diagnosticsWatchdog.stop()
+    }
+  }
+
+  Process {
+    id: logsProc
+    command: [root.pythonPath, "-E", "-s", root.scriptPath, "logs"]
+    running: false
+
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.handleLogsOutput(text)
+    }
+
+    onExited: function (exitCode) {
+      root.logsLoading = false
+      logsWatchdog.stop()
+    }
+  }
+
+  Process {
+    id: backupExportProc
+    command: [root.pythonPath, "-E", "-s", root.scriptPath, "backup-export"]
+    running: false
+
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.handleBackupExportOutput(text)
+    }
+
+    onExited: function (exitCode) {
+      root.backupExporting = false
+      backupExportWatchdog.stop()
+    }
+  }
+
+  Process {
+    id: backupImportProc
+    property string pendingText: ""
+    command: []
+    running: false
+    stdinEnabled: true
+
+    onStarted: {
+      if (backupImportProc.pendingText !== "") {
+        backupImportProc.write(backupImportProc.pendingText + "\n")
+        backupImportProc.pendingText = ""
+      }
+    }
+
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.handleBackupImportOutput(text)
+    }
+
+    onExited: function (exitCode) {
+      root.backupImporting = false
+      backupImportWatchdog.stop()
     }
   }
 
@@ -2141,6 +1980,47 @@ BarWidget {
     running: root.connected && root.popupOpen
     onTriggered: {
       if (root.connected && !root.exitInfoLoading) root.fetchExitInfo()
+    }
+  }
+
+  Timer {
+    id: connectionsTimer
+    interval: 3000
+    repeat: true
+    running: root.connected && root.popupOpen
+    onTriggered: {
+      if (root.connected && root.popupOpen) root.fetchConnections()
+    }
+  }
+
+  Timer {
+    id: trafficRestartTimer
+    interval: 2500
+    repeat: false
+    onTriggered: {
+      if (root.connected && !trafficProc.running) root.startTrafficStream()
+    }
+  }
+
+  Timer {
+    id: autoReconnectTimer
+    interval: 3000
+    repeat: false
+    onTriggered: {
+      if (root.connected || root.busy || root.resumeInFlight) return
+      if (!root.appSettings.auto_reconnect || root.activeProfileId === "") return
+      if (root.runState.error !== "engine_exited") return
+      root.runAction("connect", ["up", "{}"], 25000, "")
+    }
+  }
+
+  Timer {
+    id: noticeTimer
+    interval: 6000
+    repeat: false
+    onTriggered: {
+      root.notice = ""
+      root.noticeArgs = []
     }
   }
 
@@ -2205,16 +2085,82 @@ BarWidget {
 
   Timer {
     id: testWatchdog
-    interval: 9000
+    interval: 14000
     repeat: false
     onTriggered: {
       if (testProc.running) testProc.signal(9)
-      if (root.testingId !== "") {
-        var id = root.testingId
-        root.testingId = ""
-        root.setLatency(id, { error: "timeout" })
-      }
+      testProc.resultReceived = true
+      if (root.testingId !== "") root.setLatency(root.testingId, { error: "timeout" })
+      root.testingId = ""
+      root.testTargetId = ""
+      testProc.currentId = ""
       if (root.testQueue && root.testQueue.length > 0) root.startNextTest()
+      else root.pingingAll = false
+    }
+  }
+
+  Timer {
+    id: connectionsWatchdog
+    interval: 10000
+    repeat: false
+    onTriggered: {
+      if (connectionsProc.running) connectionsProc.signal(9)
+      root.connectionsLoading = false
+    }
+  }
+
+  Timer {
+    id: speedWatchdog
+    interval: 22000
+    repeat: false
+    onTriggered: {
+      if (speedProc.running) speedProc.signal(9)
+      root.speedTesting = false
+      if (root.speedError === "") root.speedError = "timeout"
+    }
+  }
+
+  Timer {
+    id: diagnosticsWatchdog
+    interval: 12000
+    repeat: false
+    onTriggered: {
+      if (diagnosticsProc.running) diagnosticsProc.signal(9)
+      root.diagnosticsLoading = false
+    }
+  }
+
+  Timer {
+    id: logsWatchdog
+    interval: 10000
+    repeat: false
+    onTriggered: {
+      if (logsProc.running) logsProc.signal(9)
+      root.logsLoading = false
+    }
+  }
+
+  Timer {
+    id: backupExportWatchdog
+    interval: 12000
+    repeat: false
+    onTriggered: {
+      if (backupExportProc.running) backupExportProc.signal(9)
+      root.backupExporting = false
+      root.actionError = "timeout"
+      root.actionDetail = ""
+    }
+  }
+
+  Timer {
+    id: backupImportWatchdog
+    interval: 20000
+    repeat: false
+    onTriggered: {
+      if (backupImportProc.running) backupImportProc.signal(9)
+      root.backupImporting = false
+      root.actionError = "timeout"
+      root.actionDetail = ""
     }
   }
 }

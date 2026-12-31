@@ -56,7 +56,11 @@ LOG_FILE = STATE_DIR / "sing-box.log"
 LOCK_FILE = STATE_DIR / "lock"
 ENV_FILE = _xdg("XDG_CONFIG_HOME", HOME / ".config") / "environment.d" / "90-omarchy-omaproxy.conf"
 
-PROTOCOLS = ("vless", "vmess", "trojan", "shadowsocks", "hysteria2", "socks")
+APP_VERSION = "2.0.0"
+PROTOCOLS = ("vless", "vmess", "trojan", "shadowsocks", "hysteria2", "socks", "http")
+MODES = ("tun", "proxy", "local")
+DNS_STRATEGIES = ("prefer_ipv4", "ipv4_only", "prefer_ipv6", "ipv6_only")
+DEFAULT_DNS = "1.1.1.1"
 SS_METHODS = (
     "aes-128-gcm",
     "aes-192-gcm",
@@ -80,6 +84,8 @@ TRANSPORT_HOST_RE = re.compile(r"^[A-Za-z0-9._:-]{0,253}$")
 SERVICE_RE = re.compile(r"^[A-Za-z0-9._/-]{0,128}$")
 REALITY_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 REALITY_SID_RE = re.compile(r"^[0-9a-f]{0,16}$")
+DOMAIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
+DNS_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 
 PROXY_VARS = (
     "http_proxy",
@@ -118,8 +124,16 @@ def default_config():
             "active_profile": "",
             "chain_profile": "",
             "auto_connect": False,
+            "auto_reconnect": False,
             "rotate_minutes": 0,
             "auto_failover": False,
+            "dns_server": DEFAULT_DNS,
+            "dns_strategy": "prefer_ipv4",
+            "mtu": 9000,
+            "bypass_domains": [],
+            "bypass_ips": [],
+            "bypass_processes": [],
+            "block_domains": [],
         },
     }
 
@@ -136,6 +150,7 @@ def default_state():
         "error": "",
         "error_detail": "",
         "system_proxy_applied": False,
+        "clash_port": 0,
         "boot_id": "",
     }
 
@@ -294,6 +309,7 @@ def normalize_profile(data):
     out["server"] = server
 
     out["server_port"] = parse_port(data.get("server_port", 0), "server port")
+    out["group"] = clean_text(data.get("group", ""), 32, "group")
 
     # ---- protocol fields
     uuid = clean_text(data.get("uuid", ""), 128, "uuid")
@@ -349,6 +365,11 @@ def normalize_profile(data):
         flow, method, security, alter_id = "", "", "", 0
         if password and not username:
             raise ValueError("socks username is required when password is set")
+    elif ptype == "http":
+        # HTTP CONNECT proxy, optionally over TLS when tls.enabled is true.
+        flow, method, security, alter_id = "", "", "", 0
+        if password and not username:
+            raise ValueError("http username is required when password is set")
 
     out.update({
         "uuid": uuid,
@@ -431,7 +452,7 @@ def normalize_profile(data):
     ttype = clean_text(tr_in.get("type", "tcp") or "tcp", 16, "transport").lower()
     if ttype == "h2":
         ttype = "http"
-    if ptype in ("shadowsocks", "hysteria2", "socks"):
+    if ptype in ("shadowsocks", "hysteria2", "socks", "http"):
         ttype = "tcp"
     if ttype not in TRANSPORTS:
         raise ValueError("unsupported transport")
@@ -476,8 +497,7 @@ def normalize_profile(data):
     return out
 
 
-def load_config():
-    raw = read_json(CONFIG_FILE, None)
+def sanitize_config(raw):
     cfg = default_config()
     if not isinstance(raw, dict):
         return cfg
@@ -496,7 +516,7 @@ def load_config():
     settings = raw.get("settings")
     if isinstance(settings, dict):
         mode = settings.get("mode")
-        if mode in ("tun", "proxy"):
+        if mode in MODES:
             cfg["settings"]["mode"] = mode
         try:
             cfg["settings"]["port"] = parse_local_port(settings.get("port", 2080))
@@ -517,12 +537,39 @@ def load_config():
         failover = settings.get("auto_failover")
         if isinstance(failover, bool):
             cfg["settings"]["auto_failover"] = failover
+        reconnect = settings.get("auto_reconnect")
+        if isinstance(reconnect, bool):
+            cfg["settings"]["auto_reconnect"] = reconnect
+        try:
+            cfg["settings"]["dns_server"] = normalize_dns_server(settings.get("dns_server", DEFAULT_DNS))
+        except ValueError:
+            pass
+        strategy = settings.get("dns_strategy")
+        if strategy in DNS_STRATEGIES:
+            cfg["settings"]["dns_strategy"] = strategy
+        mtu = settings.get("mtu")
+        if isinstance(mtu, int) and not isinstance(mtu, bool) and 576 <= mtu <= 9000:
+            cfg["settings"]["mtu"] = mtu
+        for key in ("bypass_domains", "block_domains"):
+            raw_list = settings.get(key)
+            if isinstance(raw_list, list):
+                cfg["settings"][key] = split_domain_list(raw_list)
+        raw_list = settings.get("bypass_ips")
+        if isinstance(raw_list, list):
+            cfg["settings"]["bypass_ips"] = split_ip_list(raw_list)
+        raw_list = settings.get("bypass_processes")
+        if isinstance(raw_list, list):
+            cfg["settings"]["bypass_processes"] = split_process_list(raw_list)
     profile_ids = {profile["id"] for profile in cfg["profiles"]}
     active = cfg["settings"]["active_profile"]
     chain = cfg["settings"]["chain_profile"]
     if chain and (not active or chain == active or chain not in profile_ids):
         cfg["settings"]["chain_profile"] = ""
     return cfg
+
+
+def load_config():
+    return sanitize_config(read_json(CONFIG_FILE, None))
 
 
 def save_config(cfg):
@@ -553,7 +600,7 @@ def read_state():
         elif isinstance(fallback, str):
             state[key] = value if isinstance(value, str) else fallback
     # runtime fields are bounded
-    state["mode"] = state["mode"] if state["mode"] in ("tun", "proxy") else ""
+    state["mode"] = state["mode"] if state["mode"] in MODES else ""
     state["profile_id"] = state["profile_id"][:64]
     state["error"] = state["error"][:64]
     state["error_detail"] = state["error_detail"][:2000]
@@ -561,6 +608,8 @@ def read_state():
         state["port"] = 0
     if state["pid"] < 0:
         state["pid"] = 0
+    if state["clash_port"] < 0 or state["clash_port"] > 65535:
+        state["clash_port"] = 0
     return state
 
 
@@ -614,6 +663,115 @@ def flag_true(value):
     if isinstance(value, bool):
         return value
     return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def split_domain_list(value):
+    """Accept a list or a comma/whitespace separated string of domains."""
+    if isinstance(value, str):
+        if len(value) > 8192:
+            raise ValueError("domain list is too long")
+        parts = re.split(r"[\s,;]+", value)
+    elif isinstance(value, list):
+        parts = []
+        for item in value[:200]:
+            if isinstance(item, str):
+                parts.append(item)
+    else:
+        raise ValueError("domain list must be text or a list")
+    out = []
+    seen = set()
+    for raw in parts:
+        if len(out) >= 100:
+            break
+        item = str(raw).strip().lower()
+        if item.startswith("*."):
+            item = item[2:]
+        item = item.strip(".")
+        if not item:
+            continue
+        if len(item) > 253 or not DOMAIN_RE.match(item) or ".." in item:
+            continue
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def normalize_dns_server(value):
+    if not isinstance(value, str):
+        raise ValueError("invalid dns server")
+    value = value.strip().lower()
+    if not value or len(value) > 253:
+        raise ValueError("invalid dns server")
+    try:
+        ipaddress.ip_address(value)
+        return value
+    except ValueError:
+        pass
+    if not DNS_HOST_RE.match(value) or ".." in value:
+        raise ValueError("invalid dns server")
+    return value
+
+
+def split_ip_list(value):
+    """Accept a list or a comma/whitespace separated string of IPs or CIDRs."""
+    if isinstance(value, str):
+        if len(value) > 8192:
+            raise ValueError("ip list is too long")
+        parts = re.split(r"[\s,;]+", value)
+    elif isinstance(value, list):
+        parts = []
+        for item in value[:200]:
+            if isinstance(item, str):
+                parts.append(item)
+    else:
+        raise ValueError("ip list must be text or a list")
+    out = []
+    seen = set()
+    for raw in parts:
+        if len(out) >= 100:
+            break
+        item = str(raw).strip()
+        if not item:
+            continue
+        try:
+            net = ipaddress.ip_network(item, strict=False)
+        except ValueError:
+            continue
+        text = str(net)
+        if text not in seen:
+            seen.add(text)
+            out.append(text)
+    return out
+
+
+def split_process_list(value):
+    """Accept a list or comma/whitespace separated process names."""
+    if isinstance(value, str):
+        if len(value) > 4096:
+            raise ValueError("process list is too long")
+        parts = re.split(r"[\s,;]+", value)
+    elif isinstance(value, list):
+        parts = []
+        for item in value[:200]:
+            if isinstance(item, str):
+                parts.append(item)
+    else:
+        raise ValueError("process list must be text or a list")
+    out = []
+    seen = set()
+    for raw in parts:
+        if len(out) >= 50:
+            break
+        item = str(raw).strip()
+        if not item or len(item) > 64:
+            continue
+        if not re.match(r"^[A-Za-z0-9._+-]+$", item):
+            continue
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
 
 
 def parse_link(uri):
@@ -756,6 +914,27 @@ def parse_link(uri):
             "transport": {"type": "tcp", "path": "", "host": "", "service_name": ""},
         }
 
+    if scheme in ("http", "https"):
+        if port is None:
+            raise ValueError("http proxy link needs a port")
+        return {
+            "type": "http",
+            "name": name,
+            "server": hostname,
+            "server_port": port,
+            "username": unquote(parts.username or ""),
+            "password": unquote(parts.password or ""),
+            "tls": {
+                "enabled": scheme == "https",
+                "server_name": q("sni", "") or (hostname if scheme == "https" else ""),
+                "insecure": q_bool("allowInsecure") or q_bool("insecure") or q_bool("skip-cert-verify"),
+                "alpn": [part.strip() for part in q("alpn", "").split(",") if part.strip()],
+                "fingerprint": "",
+                "reality": {"enabled": False, "public_key": "", "short_id": ""},
+            },
+            "transport": {"type": "tcp", "path": "", "host": "", "service_name": ""},
+        }
+
     if scheme == "vless":
         if port is None:
             port = 443
@@ -871,6 +1050,11 @@ def build_outbound(profile, tag="proxy", detour=""):
             outbound["username"] = profile["username"]
         if profile.get("password"):
             outbound["password"] = profile["password"]
+    elif ptype == "http":
+        if profile.get("username"):
+            outbound["username"] = profile["username"]
+        if profile.get("password"):
+            outbound["password"] = profile["password"]
 
     tls = profile["tls"]
     if tls["enabled"]:
@@ -912,12 +1096,13 @@ def build_outbound(profile, tag="proxy", detour=""):
     return outbound
 
 
-def build_singbox_config(profile, mode, port, chain_profile=None):
+def build_singbox_config(profile, mode, port, chain_profile=None, routing=None, dns_server=DEFAULT_DNS, dns_strategy="prefer_ipv4", mtu=9000, clash_port=0):
     # With a chain, traffic enters the first hop ("proxy") and exits through the
     # second hop ("chain"), whose dialer is detoured through the first. DNS in
     # TUN mode and the route's final outbound both use the exit of the chain.
     final_tag = "chain" if chain_profile is not None else "proxy"
-    dns_servers = [{"tag": "dns-local", "type": "udp", "server": "1.1.1.1"}]
+    routing = routing if isinstance(routing, dict) else {}
+    dns_servers = [{"tag": "dns-local", "type": "udp", "server": dns_server}]
     rules = []
     inbounds = []
 
@@ -925,7 +1110,7 @@ def build_singbox_config(profile, mode, port, chain_profile=None):
         dns_servers.append({
             "tag": "dns-proxy",
             "type": "https",
-            "server": "1.1.1.1",
+            "server": dns_server,
             "detour": final_tag,
         })
         rules.append({"action": "sniff"})
@@ -935,7 +1120,7 @@ def build_singbox_config(profile, mode, port, chain_profile=None):
             "tag": "tun-in",
             "interface_name": "omaproxy0",
             "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
-            "mtu": 9000,
+            "mtu": mtu,
             "auto_route": True,
             "strict_route": True,
             "stack": "system",
@@ -945,6 +1130,18 @@ def build_singbox_config(profile, mode, port, chain_profile=None):
     # Proxy mode gets domains directly from HTTP/SOCKS clients, so it needs no
     # protocol sniffing; skipping it saves work and latency per connection.
     rules.append({"ip_is_private": True, "outbound": "direct"})
+    block_domains = routing.get("block_domains") if isinstance(routing.get("block_domains"), list) else []
+    bypass_domains = routing.get("bypass_domains") if isinstance(routing.get("bypass_domains"), list) else []
+    bypass_ips = routing.get("bypass_ips") if isinstance(routing.get("bypass_ips"), list) else []
+    bypass_processes = routing.get("bypass_processes") if isinstance(routing.get("bypass_processes"), list) else []
+    if block_domains:
+        rules.append({"domain_suffix": list(block_domains), "action": "reject"})
+    if bypass_domains:
+        rules.append({"domain_suffix": list(bypass_domains), "outbound": "direct"})
+    if bypass_ips:
+        rules.append({"ip_cidr": list(bypass_ips), "outbound": "direct"})
+    if bypass_processes:
+        rules.append({"process_name": list(bypass_processes), "outbound": "direct"})
     inbounds.append({
         "type": "mixed",
         "tag": "mixed-in",
@@ -957,12 +1154,12 @@ def build_singbox_config(profile, mode, port, chain_profile=None):
         outbounds.append(build_outbound(chain_profile, "chain", detour="proxy"))
     outbounds.append({"type": "direct", "tag": "direct"})
 
-    return {
-        "log": {"level": "warn", "timestamp": True},
+    cfg = {
+        "log": {"level": "info", "timestamp": True},
         "dns": {
             "servers": dns_servers,
             "final": "dns-proxy" if mode == "tun" else "dns-local",
-            "strategy": "prefer_ipv4",
+            "strategy": dns_strategy if dns_strategy in DNS_STRATEGIES else "prefer_ipv4",
         },
         "inbounds": inbounds,
         "outbounds": outbounds,
@@ -973,6 +1170,22 @@ def build_singbox_config(profile, mode, port, chain_profile=None):
             "default_domain_resolver": "dns-local",
         },
     }
+    if clash_port:
+        cfg["experimental"] = {
+            "clash_api": {
+                "external_controller": f"127.0.0.1:{int(clash_port)}",
+            }
+        }
+    return cfg
+
+
+def pick_free_port():
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            return int(sock.getsockname()[1])
+    except OSError:
+        return 0
 
 
 # --------------------------------------------------------------------------
@@ -1067,14 +1280,14 @@ def clean_log_text(text):
     return "".join(ch for ch in text if ch == "\n" or ch == "\t" or ord(ch) >= 32).strip()
 
 
-def read_log_tail(max_lines=12):
+def read_log_tail(max_lines=12, max_chars=2000):
     try:
         text = LOG_FILE.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
     text = clean_log_text(text)
     lines = [line.strip()[:300] for line in text.splitlines() if line.strip()]
-    return "\n".join(lines[-max_lines:])[:2000]
+    return "\n".join(lines[-max_lines:])[:max_chars]
 
 
 def last_log_line():
@@ -1272,6 +1485,7 @@ def build_status(extra=None):
     state = reconcile_state()
     payload = {
         "ok": True,
+        "version": APP_VERSION,
         "config": cfg,
         "runtime": {
             "running": state["running"],
@@ -1328,7 +1542,7 @@ def cmd_up(overrides_arg):
             settings["active_profile"] = value
         if "mode" in overrides:
             value = overrides["mode"]
-            if value not in ("tun", "proxy"):
+            if value not in MODES:
                 raise ValueError("invalid mode")
             settings["mode"] = value
         if "port" in overrides:
@@ -1343,6 +1557,40 @@ def cmd_up(overrides_arg):
             if not isinstance(value, bool):
                 raise ValueError("invalid auto_connect")
             settings["auto_connect"] = value
+        if "auto_reconnect" in overrides:
+            value = overrides["auto_reconnect"]
+            if not isinstance(value, bool):
+                raise ValueError("invalid auto_reconnect")
+            settings["auto_reconnect"] = value
+        if "auto_failover" in overrides:
+            value = overrides["auto_failover"]
+            if not isinstance(value, bool):
+                raise ValueError("invalid auto_failover")
+            settings["auto_failover"] = value
+        if "rotate_minutes" in overrides:
+            value = overrides["rotate_minutes"]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > 1440:
+                raise ValueError("invalid rotate_minutes")
+            settings["rotate_minutes"] = value
+        if "dns_server" in overrides:
+            settings["dns_server"] = normalize_dns_server(overrides["dns_server"])
+        if "dns_strategy" in overrides:
+            value = overrides["dns_strategy"]
+            if value not in DNS_STRATEGIES:
+                raise ValueError("invalid dns_strategy")
+            settings["dns_strategy"] = value
+        if "mtu" in overrides:
+            value = overrides["mtu"]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 576 or value > 9000:
+                raise ValueError("invalid mtu")
+            settings["mtu"] = value
+        for key in ("bypass_domains", "block_domains"):
+            if key in overrides:
+                settings[key] = split_domain_list(overrides[key])
+        if "bypass_ips" in overrides:
+            settings["bypass_ips"] = split_ip_list(overrides["bypass_ips"])
+        if "bypass_processes" in overrides:
+            settings["bypass_processes"] = split_process_list(overrides["bypass_processes"])
     except ValueError as exc:
         return err("invalid_input", str(exc))
 
@@ -1394,7 +1642,24 @@ def cmd_up(overrides_arg):
     if settings["mode"] == "tun" and not engine["tun_capable"]:
         return fail("tun_cap_missing", f"CAP_NET_ADMIN is not set on {engine['path']}")
 
-    sb_cfg = build_singbox_config(profile, settings["mode"], settings["port"], chain)
+    clash_port = pick_free_port()
+    routing = {
+        "bypass_domains": settings["bypass_domains"],
+        "block_domains": settings["block_domains"],
+        "bypass_ips": settings["bypass_ips"],
+        "bypass_processes": settings["bypass_processes"],
+    }
+    sb_cfg = build_singbox_config(
+        profile,
+        settings["mode"],
+        settings["port"],
+        chain,
+        routing=routing,
+        dns_server=settings["dns_server"],
+        dns_strategy=settings["dns_strategy"],
+        mtu=settings["mtu"],
+        clash_port=clash_port,
+    )
     try:
         atomic_write(SB_CONFIG, json.dumps(sb_cfg, ensure_ascii=False, indent=2) + "\n", 0o600)
     except OSError as exc:
@@ -1463,6 +1728,7 @@ def cmd_up(overrides_arg):
         "port": settings["port"],
         "pid": proc.pid,
         "started_at": time.time(),
+        "clash_port": clash_port,
     })
     if settings["mode"] == "proxy":
         fresh["system_proxy_applied"] = bool(apply_system_proxy(settings["port"]))
@@ -1660,6 +1926,23 @@ def cmd_favorite_profile(profile_id):
     return build_status({"saved_id": profile["id"], "favorite": profile["favorite"]})
 
 
+def cmd_duplicate_profile(profile_id):
+    cfg = load_config()
+    source = next((item for item in cfg["profiles"] if item["id"] == profile_id), None)
+    if source is None:
+        return err("not_found", "profile not found")
+    if len(cfg["profiles"]) >= 100:
+        return err("invalid_input", "profile limit reached")
+    copy = json.loads(json.dumps(source))
+    copy["id"] = new_profile_id(cfg)
+    copy["favorite"] = False
+    base = (source.get("name", "") + " copy").strip()
+    copy["name"] = base[:80] if base else "copy"
+    cfg["profiles"].append(copy)
+    save_config(cfg)
+    return build_status({"added_id": copy["id"], "saved_id": copy["id"]})
+
+
 def build_share_link(profile):
     ptype = profile["type"]
     server = profile["server"]
@@ -1757,6 +2040,20 @@ def build_share_link(profile):
             auth += "@"
         return f"socks5://{auth}{host}:{profile['server_port']}#{name}"
 
+    if ptype == "http":
+        auth = ""
+        if profile.get("username"):
+            auth = quote(profile["username"], safe="")
+            if profile.get("password"):
+                auth += ":" + quote(profile["password"], safe="")
+            auth += "@"
+        scheme = "https" if tls["enabled"] else "http"
+        params = []
+        if tls["enabled"]:
+            common_tls_params(params)
+        query = ("?" + urlencode(params)) if params else ""
+        return f"{scheme}://{auth}{host}:{profile['server_port']}{query}#{name}"
+
     raise ValueError("unsupported protocol")
 
 
@@ -1771,6 +2068,134 @@ def cmd_export_link(profile_id):
         return err("export_failed", str(exc))
     return build_status({"link": link, "exported_id": profile["id"]})
 
+
+BACKUP_FORMAT = "omaproxy-backup"
+
+
+def cmd_backup_export():
+    cfg = load_config()
+    payload = {
+        "format": BACKUP_FORMAT,
+        "version": 2,
+        "exported_at": int(time.time()),
+        "config": cfg,
+    }
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(raw) > 1024 * 1024:
+        return err("invalid_input", "configuration is too large to back up")
+    encoded = base64.b64encode(raw).decode("ascii")
+    return {
+        "ok": True,
+        "backup": encoded,
+        "profile_count": len(cfg["profiles"]),
+        "format": BACKUP_FORMAT,
+    }
+
+
+def decode_backup(data):
+    if not isinstance(data, str):
+        raise ValueError("backup data must be text")
+    text = data.strip()
+    if not text or len(text) > 2 * 1024 * 1024:
+        raise ValueError("backup data is empty or too large")
+    raw_bytes = None
+    try:
+        raw_bytes = base64.b64decode(re.sub(r"\s+", "", text), validate=True)
+    except Exception:
+        raw_bytes = None
+    candidates = []
+    if raw_bytes is not None and len(raw_bytes) <= 1024 * 1024:
+        candidates.append(raw_bytes)
+    candidates.append(text.encode("utf-8"))
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        if isinstance(parsed.get("config"), dict):
+            return parsed["config"]
+        if isinstance(parsed.get("profiles"), list):
+            return parsed
+    raise ValueError("backup data is not a valid OmaProxy backup")
+
+
+def import_backup_text(text, replace=False):
+    if not isinstance(text, str):
+        raise ValueError("backup data must be text")
+    if len(text) > 2 * 1024 * 1024:
+        raise ValueError("backup data is too large")
+    try:
+        backup_cfg = decode_backup(text)
+    except ValueError as exc:
+        return err("invalid_input", str(exc))
+    added = 0
+    skipped = 0
+    if replace:
+        candidate = sanitize_config(backup_cfg)
+        raw_profiles = backup_cfg.get("profiles")
+        if isinstance(raw_profiles, list) and raw_profiles and not candidate["profiles"]:
+            return err("invalid_input", "backup contained no valid profiles")
+        state = reconcile_state()
+        if state["running"]:
+            cmd_down()
+        save_config(candidate)
+        clear_error_if_idle()
+        return build_status({
+            "added_count": len(candidate["profiles"]),
+            "skipped_count": 0,
+            "restored": True,
+        })
+
+    cfg = load_config()
+    existing_keys = {profile_connection_key(item) for item in cfg["profiles"]}
+    raw_profiles = backup_cfg.get("profiles")
+    if not isinstance(raw_profiles, list):
+        return err("invalid_input", "backup contains no profile list")
+    for item in raw_profiles[:100]:
+        if len(cfg["profiles"]) >= 100:
+            skipped += 1
+            continue
+        try:
+            profile = normalize_profile(item)
+        except ValueError:
+            skipped += 1
+            continue
+        key = profile_connection_key(profile)
+        if key in existing_keys:
+            skipped += 1
+            continue
+        if not profile["id"] or any(existing["id"] == profile["id"] for existing in cfg["profiles"]):
+            profile["id"] = new_profile_id(cfg)
+        cfg["profiles"].append(profile)
+        existing_keys.add(key)
+        added += 1
+    if added:
+        if not cfg["settings"]["active_profile"]:
+            cfg["settings"]["active_profile"] = cfg["profiles"][0]["id"]
+        save_config(cfg)
+        clear_error_if_idle()
+    return build_status({"added_count": added, "skipped_count": skipped, "restored": False})
+
+
+def cmd_backup_import(mode):
+    if mode not in ("merge", "replace"):
+        return err("invalid_input", "mode must be merge or replace")
+    # One newline-terminated line of backup text on stdin. Line based so the
+    # QML caller does not need to close the pipe; backups are base64 text.
+    raw = sys.stdin.buffer.readline(2 * 1024 * 1024 + 2)
+    if len(raw) > 2 * 1024 * 1024:
+        return err("invalid_input", "backup data is too large")
+    if raw.endswith(b"\n"):
+        raw = raw[:-1]
+    if raw.endswith(b"\r"):
+        raw = raw[:-1]
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return err("invalid_input", "backup data must be UTF-8 text")
+    return import_backup_text(text, mode == "replace")
 
 def decode_subscription_links(raw_bytes):
     try:
@@ -1795,7 +2220,7 @@ def decode_subscription_links(raw_bytes):
         if not line:
             continue
         scheme = line.split("://", 1)[0].lower() if "://" in line else ""
-        if scheme in ("vless", "vmess", "trojan", "ss", "hysteria2", "hy2", "socks", "socks5"):
+        if scheme in ("vless", "vmess", "trojan", "ss", "hysteria2", "hy2", "socks", "socks5", "http", "https"):
             links.append(line[:8192])
     return links
 
@@ -1899,6 +2324,7 @@ def fetch_exit_info(port, timeout=8.0):
         return {
             "ip": ip,
             "country": clean_text(str(data.get("country", "") or ""), 80, "country"),
+            "country_code": clean_text(str(data.get("countryCode", "") or ""), 2, "country code").upper(),
             "city": clean_text(str(data.get("city", "") or ""), 80, "city"),
             "isp": clean_text(str(data.get("isp", "") or ""), 120, "isp"),
         }
@@ -1917,6 +2343,7 @@ def fetch_exit_info(port, timeout=8.0):
         return {
             "ip": ip,
             "country": clean_text(str(data.get("country", "") or ""), 80, "country"),
+            "country_code": clean_text(str(data.get("country_code", "") or ""), 2, "country code").upper(),
             "city": clean_text(str(data.get("city", "") or ""), 80, "city"),
             "isp": clean_text(str(connection.get("isp", "") or connection.get("org", "") or ""), 120, "isp"),
         }
@@ -1929,10 +2356,10 @@ def fetch_exit_info(port, timeout=8.0):
         ip = clean_text(str(data.get("ip", "")), 64, "ip")
         if not valid_ip(ip):
             return None
-        return {"ip": ip, "country": "", "city": "", "isp": ""}
+        return {"ip": ip, "country": "", "country_code": "", "city": "", "isp": ""}
 
     endpoints = (
-        ("http://ip-api.com/json/?fields=status,message,query,country,city,isp", parse_ipapi),
+        ("http://ip-api.com/json/?fields=status,message,query,country,countryCode,city,isp", parse_ipapi),
         ("https://ipwho.is/", parse_ipwho),
         ("https://api.ipify.org?format=json", parse_ipify),
     )
@@ -1957,6 +2384,72 @@ def fetch_exit_info(port, timeout=8.0):
     return None, last_error
 
 
+def http_download_via_proxy(port, url, timeout=12.0, max_bytes=20 * 1024 * 1024):
+    """Download through the local mixed inbound and return (bytes, seconds, ttfb_ms)."""
+    parts = urlsplit(url)
+    host = parts.hostname
+    if parts.scheme != "https" or not host:
+        return None
+    conn = None
+    started = time.monotonic()
+    try:
+        conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=timeout, context=ssl.create_default_context())
+        conn.set_tunnel(host, parts.port or 443)
+        target = parts.path or "/"
+        if parts.query:
+            target += "?" + parts.query
+        conn.request("GET", target, headers={
+            "User-Agent": "OmaProxy/2.0",
+            "Accept": "application/octet-stream",
+            "Connection": "close",
+            "Host": host,
+        })
+        response = conn.getresponse()
+        if response.status != 200:
+            return None
+        first = response.read(1)
+        ttfb = (time.monotonic() - started) * 1000.0
+        total = len(first)
+        deadline = time.monotonic() + timeout
+        while total < max_bytes and time.monotonic() < deadline:
+            chunk = response.read(min(65536, max_bytes - total))
+            if not chunk:
+                break
+            total += len(chunk)
+        elapsed = time.monotonic() - started
+        if total <= 0 or elapsed <= 0:
+            return None
+        return total, elapsed, max(0, int(round(ttfb)))
+    except (OSError, ssl.SSLError, http.client.HTTPException, ValueError):
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def cmd_speed_test():
+    with locked():
+        state = reconcile_state()
+    if not state["running"]:
+        return err("not_connected", "tunnel is not running")
+    url = "https://speed.cloudflare.com/__down?bytes=10000000"
+    result = http_download_via_proxy(state["port"], url, timeout=12.0)
+    if result is None:
+        return err("test_failed", "speed test download failed")
+    total, elapsed, ttfb = result
+    mbps = round((total * 8.0) / elapsed / 1_000_000.0, 2)
+    return {
+        "ok": True,
+        "mbps": max(0.0, min(mbps, 100000.0)),
+        "bytes": max(0, min(int(total), 20 * 1024 * 1024)),
+        "seconds": round(max(0.0, min(elapsed, 120.0)), 2),
+        "latency_ms": max(0, min(int(ttfb), 600000)),
+    }
+
+
 def cmd_exit_ip():
     with locked():
         state = reconcile_state()
@@ -1968,6 +2461,168 @@ def cmd_exit_ip():
     result = {"ok": True}
     result.update(info)
     return result
+
+
+def clash_get(clash_port, path, timeout=3.0):
+    if not clash_port:
+        return None
+    conn = None
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", int(clash_port), timeout=timeout)
+        conn.request("GET", path, headers={"Accept": "application/json", "Connection": "close"})
+        response = conn.getresponse()
+        if response.status != 200:
+            return None
+        body = response.read(2 * 1024 * 1024 + 1)
+        if len(body) > 2 * 1024 * 1024:
+            return None
+        data = json.loads(body.decode("utf-8", errors="replace"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def cmd_connections():
+    with locked():
+        state = reconcile_state()
+    if not state["running"]:
+        return err("not_connected", "tunnel is not running")
+    data = clash_get(state.get("clash_port", 0), "/connections")
+    if data is None:
+        return err("not_connected", "traffic API is not ready")
+    items = data.get("connections")
+    active = len(items) if isinstance(items, list) else 0
+    down = data.get("downloadTotal", 0)
+    up = data.get("uploadTotal", 0)
+
+    def bounded_text(value, limit):
+        text = "".join(ch for ch in str(value if value is not None else "") if 32 <= ord(ch) < 127)[:limit]
+        return text
+
+    def bounded_count(value):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return 0
+        return max(0, min(int(value), 10 ** 15))
+
+    summaries = []
+    if isinstance(items, list):
+        for item in items[:30]:
+            if not isinstance(item, dict):
+                continue
+            meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+            host = bounded_text(meta.get("host") or "", 120)
+            destination_ip = bounded_text(meta.get("destinationIP") or "", 64)
+            destination_port = bounded_text(meta.get("destinationPort") or "", 8)
+            network = bounded_text(meta.get("network") or "", 12)
+            destination = destination_ip + (":" + destination_port if destination_port else "")
+            chains = item.get("chains")
+            chain_text = ", ".join(bounded_text(part, 40) for part in chains[:4]) if isinstance(chains, list) else ""
+            summaries.append({
+                "id": bounded_text(item.get("id") or "", 24),
+                "host": host or destination_ip,
+                "destination": destination,
+                "network": network,
+                "download": bounded_count(item.get("download")),
+                "upload": bounded_count(item.get("upload")),
+                "chains": chain_text,
+                "rule": bounded_text(item.get("rule") or "", 64),
+            })
+
+    return {
+        "ok": True,
+        "active_connections": max(0, min(int(active), 100000)),
+        "download_total": max(0, min(int(down) if isinstance(down, (int, float)) else 0, 10 ** 15)),
+        "upload_total": max(0, min(int(up) if isinstance(up, (int, float)) else 0, 10 ** 15)),
+        "items": summaries,
+    }
+
+
+def cmd_logs():
+    return {"ok": True, "log_tail": read_log_tail(160, 12000)}
+
+
+def cmd_diagnostics():
+    with locked():
+        cfg = load_config()
+        state = reconcile_state()
+    engine = engine_info()
+    active = next((p for p in cfg["profiles"] if p["id"] == state["profile_id"]), None)
+    if active is None:
+        active = next((p for p in cfg["profiles"] if p["id"] == cfg["settings"]["active_profile"]), None)
+    chain = next((p for p in cfg["profiles"] if p["id"] == state["chain_profile_id"]), None)
+    if chain is None:
+        chain = next((p for p in cfg["profiles"] if p["id"] == cfg["settings"]["chain_profile"]), None)
+    s = cfg["settings"]
+    lines = [
+        f"OmaProxy {APP_VERSION} diagnostics",
+        f"engine: installed={engine['installed']} path={engine['path']} version={engine['version']} tun_capable={engine['tun_capable']}",
+        f"runtime: running={state['running']} mode={state['mode'] or '-'} port={state['port']} pid={state['pid']} system_proxy={state['system_proxy_applied']}",
+        f"active: {active['name'] + ' (' + active['type'] + ')' if active else '-'}",
+        f"chain: {chain['name'] + ' (' + chain['type'] + ')' if chain else '-'}",
+        f"profiles: {len(cfg['profiles'])}",
+        f"settings: mode={s['mode']} port={s['port']} auto_connect={s['auto_connect']} auto_reconnect={s['auto_reconnect']} auto_failover={s['auto_failover']} rotate={s['rotate_minutes']}m dns={s['dns_server']} strategy={s['dns_strategy']} mtu={s['mtu']}",
+        f"bypass_domains: {', '.join(s['bypass_domains']) or '-'}",
+        f"bypass_ips: {', '.join(s['bypass_ips']) or '-'}",
+        f"bypass_processes: {', '.join(s['bypass_processes']) or '-'}",
+        f"block_domains: {', '.join(s['block_domains']) or '-'}",
+    ]
+    if state["error"]:
+        lines.append(f"error: {state['error']} {state['error_detail']}".strip())
+    tail = read_log_tail(40, 6000)
+    lines.append("recent log:")
+    lines.append(tail or "(empty)")
+    return {"ok": True, "diagnostics": "\n".join(lines)[:16000]}
+
+
+def cmd_traffic_stream():
+    with locked():
+        state = reconcile_state()
+    if not state["running"] or not state.get("clash_port"):
+        sys.stdout.write(json.dumps({"ok": False, "error": "not_connected"}) + "\n")
+        sys.stdout.flush()
+        return
+    conn = None
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", int(state["clash_port"]), timeout=8)
+        conn.request("GET", "/traffic", headers={"Accept": "application/json", "Connection": "keep-alive"})
+        response = conn.getresponse()
+        if response.status != 200:
+            return
+        while True:
+            line = response.readline()
+            if not line:
+                break
+            text = line.decode("utf-8", errors="replace").strip()
+            if not text:
+                continue
+            try:
+                data = json.loads(text)
+            except ValueError:
+                continue
+            if not isinstance(data, dict):
+                continue
+            up = data.get("up", 0)
+            down = data.get("down", 0)
+            if not isinstance(up, (int, float)) or not isinstance(down, (int, float)):
+                continue
+            up = max(0, min(int(up), 10 ** 12))
+            down = max(0, min(int(down), 10 ** 12))
+            sys.stdout.write(json.dumps({"up": up, "down": down}) + "\n")
+            sys.stdout.flush()
+    except (OSError, ValueError, http.client.HTTPException, BrokenPipeError):
+        return
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def cmd_check():
@@ -2006,7 +2661,7 @@ def cmd_settings(raw):
     explicit_chain = "chain_profile" in data
     try:
         if "mode" in data:
-            if data["mode"] not in ("tun", "proxy"):
+            if data["mode"] not in MODES:
                 raise ValueError("invalid mode")
             cfg["settings"]["mode"] = data["mode"]
         if "port" in data:
@@ -2024,6 +2679,28 @@ def cmd_settings(raw):
             if not isinstance(data["auto_failover"], bool):
                 raise ValueError("invalid auto_failover")
             cfg["settings"]["auto_failover"] = data["auto_failover"]
+        if "auto_reconnect" in data:
+            if not isinstance(data["auto_reconnect"], bool):
+                raise ValueError("invalid auto_reconnect")
+            cfg["settings"]["auto_reconnect"] = data["auto_reconnect"]
+        if "dns_server" in data:
+            cfg["settings"]["dns_server"] = normalize_dns_server(data["dns_server"])
+        if "dns_strategy" in data:
+            if data["dns_strategy"] not in DNS_STRATEGIES:
+                raise ValueError("invalid dns_strategy")
+            cfg["settings"]["dns_strategy"] = data["dns_strategy"]
+        if "mtu" in data:
+            value = data["mtu"]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 576 or value > 9000:
+                raise ValueError("invalid mtu")
+            cfg["settings"]["mtu"] = value
+        for key in ("bypass_domains", "block_domains"):
+            if key in data:
+                cfg["settings"][key] = split_domain_list(data[key])
+        if "bypass_ips" in data:
+            cfg["settings"]["bypass_ips"] = split_ip_list(data["bypass_ips"])
+        if "bypass_processes" in data:
+            cfg["settings"]["bypass_processes"] = split_process_list(data["bypass_processes"])
         if "active_profile" in data or "profile_id" in data:
             value = data.get("active_profile", data.get("profile_id"))
             if not isinstance(value, str) or (value and not ID_RE.match(value)):
@@ -2114,6 +2791,49 @@ def cmd_setup_install():
     return build_status()
 
 
+def cmd_ping(profile_id):
+    cfg = load_config()
+    profile = next((item for item in cfg["profiles"] if item["id"] == profile_id), None)
+    if profile is None:
+        return err("not_found", "profile not found")
+    samples = []
+    errors = []
+    for attempt in range(4):
+        started = time.monotonic()
+        try:
+            with socket.create_connection((profile["server"], profile["server_port"]), timeout=1.5):
+                pass
+            samples.append(max(0, int(round((time.monotonic() - started) * 1000))))
+        except (socket.timeout, TimeoutError):
+            samples.append(None)
+            errors.append("timeout")
+        except OSError as exc:
+            samples.append(None)
+            errors.append(str(exc)[:120])
+        if attempt < 3:
+            time.sleep(0.05)
+    good = [value for value in samples if isinstance(value, int)]
+    if not good:
+        detail = errors[-1] if errors else "connection failed"
+        return {"ok": False, "error": "timeout" if all(e == "timeout" for e in errors) else "test_failed", "detail": detail}
+    average = sum(good) / len(good)
+    jitter = 0.0
+    if len(good) > 1:
+        diffs = [abs(good[i] - good[i - 1]) for i in range(1, len(good))]
+        jitter = sum(diffs) / len(diffs)
+    return {
+        "ok": True,
+        "profile_id": profile_id,
+        "latency_ms": min(good),
+        "min_ms": min(good),
+        "max_ms": max(good),
+        "avg_ms": int(round(average)),
+        "jitter_ms": int(round(jitter)),
+        "loss_percent": int(round((len(samples) - len(good)) * 100 / len(samples))),
+        "samples": [value if isinstance(value, int) else -1 for value in samples],
+    }
+
+
 def cmd_test(profile_id):
     cfg = load_config()
     profile = next((item for item in cfg["profiles"] if item["id"] == profile_id), None)
@@ -2147,14 +2867,24 @@ def main(argv):
         if not argument:
             return err("invalid_input", "missing profile id")
         return cmd_test(argument)
+    if command == "ping":
+        if not argument:
+            return err("invalid_input", "missing profile id")
+        return cmd_ping(argument)
     if command == "exit-ip":
         return cmd_exit_ip()
     if command == "check":
         return cmd_check()
+    if command == "speed-test":
+        return cmd_speed_test()
     if command == "import-sub":
         if not argument:
             return err("invalid_input", "missing subscription url")
         return cmd_import_sub(argument)
+    if command == "connections":
+        return cmd_connections()
+    if command == "diagnostics":
+        return cmd_diagnostics()
 
     with locked():
         if command == "status":
@@ -2191,6 +2921,16 @@ def main(argv):
             if not argument:
                 return err("invalid_input", "missing profile id")
             return cmd_favorite_profile(argument)
+        if command == "duplicate-profile":
+            if not argument:
+                return err("invalid_input", "missing profile id")
+            return cmd_duplicate_profile(argument)
+        if command == "backup-export":
+            return cmd_backup_export()
+        if command == "backup-import":
+            return cmd_backup_import(argument or "merge")
+        if command == "logs":
+            return cmd_logs()
         if command == "export-link":
             if not argument:
                 return err("invalid_input", "missing profile id")
@@ -2201,6 +2941,12 @@ def main(argv):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "traffic-stream":
+        try:
+            cmd_traffic_stream()
+        except KeyboardInterrupt:
+            pass
+        sys.exit(0)
     try:
         result = main(sys.argv)
     except ValueError as exc:

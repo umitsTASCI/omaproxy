@@ -1,8 +1,8 @@
 # OmaProxy
 
-OmaProxy is an [Omarchy](https://omarchy.org) bar widget and popup for connecting to
-VLESS, VMess, Trojan, Shadowsocks, Hysteria2 and SOCKS5 servers through
-[sing-box](https://sing-box.sagernet.org).
+OmaProxy is an [Omarchy](https://omarchy.org) bar widget and dashboard for connecting
+to VLESS, VMess, Trojan, Shadowsocks, Hysteria2, SOCKS5 and HTTP(S) proxy servers
+through [sing-box](https://sing-box.sagernet.org).
 
 It works like a small desktop VPN client:
 
@@ -10,50 +10,65 @@ It works like a small desktop VPN client:
   proxy, with LAN and private ranges left reachable directly.
 - **System proxy** opens a local HTTP/SOCKS5 proxy and points the desktop's proxy
   settings and proxy environment variables at it.
+- **Local only** opens the same local mixed proxy on `127.0.0.1:<port>` and leaves
+  system routing alone, for apps you point at the port yourself.
 
-![OmaProxy popup](preview.png)
+The popup is a sidebar dashboard: **Dashboard**, **Servers**, **Chain**, **Import**,
+**Tools**, **Settings** and **Logs**.
+
+![OmaProxy dashboard](preview.png)
 
 ## Features
 
-- Paste a share link (`vless://`, `vmess://`, `trojan://`, `ss://`, `hysteria2://`,
-  `hy2://`, `socks5://`) to add a server, or fill in every field by hand.
-- **Subscription import**: paste an `http(s)://` subscription URL and the plugin
-  downloads the list (plain or base64, up to 2 MB), adds every new server and skips
-  links that match an existing profile.
-- **Exit IP card**: while connected the popup shows the live exit IP, location, ISP,
-  round-trip latency and tunnel uptime, refreshed on demand and every 25 seconds while
-  open. The bar tooltip includes the exit IP too.
-- **Favorites and search**: star servers to pin them to the top, and filter the list
-  by name, address or protocol. Favorites never change the order used by *Change IP*.
-- **Test all latencies**: one button measures every saved server in sequence and
-  colors the results (fast / medium / slow / failed).
-- **Share links**: copy a server back to the clipboard as a share link from its row.
-- **Paste & connect**: one button reads the share link from the clipboard, adds it
-  (or reuses an identical saved profile), switches to system-proxy mode and connects
-  immediately. LAN servers such as `vless://…@192.168.49.1:8282` work the same way.
-- Full manual profile editor: protocol, address/port, UUID/password, VLESS flow,
-  VMess security and alter ID, Shadowsocks method, transport (`tcp`, `ws`, `grpc`,
-  `http`, `httpupgrade`) with path/host/service name, TLS on/off, **SNI**, skip
-  certificate verification, ALPN, **uTLS fingerprint** and **Reality** public key /
-  short ID.
-- Multiple saved profiles, one-click switching (also while connected), inline edit
-  and delete confirmation, per-server TCP latency check.
+- **Large dashboard**: connection hero with route, local mixed proxy hint and mode
+  switch, metric tiles (exit IP, uptime/health, active connections/totals, last speed
+  test), a live download/upload traffic graph from the Clash API stream, quick
+  actions and engine setup when needed.
+- **Servers tab**: search, group filter, sorting (favorites first, name, protocol,
+  latency), pin favorites, duplicate, copy share link, edit, delete with inline
+  confirmation, per-row latency badge with tooltip (min latency, jitter, loss) and a
+  *Test all server latencies* button.
+- **Four TCP probes**: every latency test runs 4 probes and records minimum latency,
+  jitter and packet loss; the tools tab shows a summary of how many servers were
+  tested.
+- **Two-hop chain tab**: pick entry and exit servers, inspect the active route,
+  swap hops, or paste a clipboard link as the second hop.
+- **Import tab**: share links (`vless://`, `vmess://`, `trojan://`, `ss://`,
+  `hysteria2://`, `hy2://`, `socks5://`, `http://`, `https://`), subscriptions (plain
+  or base64, up to 2 MB) and a full **backup & restore** flow. Export every profile
+  and setting as one text blob, copy it, or paste a backup back in merge or replace
+  mode.
+- **Tools tab**: speed test (10 MB download through the active tunnel: throughput,
+  first byte, downloaded size, elapsed time), live connections table with host,
+  network, totals and chain, connection health check, exit IP refresh, ping all
+  servers and a secret-redacted diagnostics snapshot with copy.
+- **Settings tab**: tunnel mode (TUN, system proxy, local only), local port, DNS
+  server, DNS strategy (prefer IPv4/IPv6, IPv4/IPv6 only), TUN MTU, split routing
+  (bypass domains, IPs/CIDRs, process names), blocked domains, connect on startup,
+  auto reconnect, auto failover, auto IP rotation and engine summary. Changing
+  network or routing settings while connected restarts the tunnel with the new
+  values.
+- **Logs tab**: recent `sing-box` engine output with refresh and copy.
+- **Profile groups** and full manual profile editor: protocol, address/port,
+  UUID/password, VLESS flow, VMess security and alter ID, Shadowsocks method,
+  transport (`tcp`, `ws`, `grpc`, `http`, `httpupgrade`) with path/host/service name,
+  TLS on/off, **SNI**, skip certificate verification, ALPN, **uTLS fingerprint** and
+  **Reality** public key / short ID, plus a group label.
+- **Exit IP card**: while connected the dashboard shows the live exit IP, location,
+  ISP and flag, refreshed on demand and every 25 seconds while open. The bar tooltip
+  includes the exit IP too.
 - **Health checks**: a periodic probe through the tunnel updates the Healthy /
   Unhealthy badge. With *Auto failover* enabled, a failed check switches to the next
   server automatically.
 - **Auto IP rotation**: optionally change the exit IP on a timer (off, 5, 15, 30, 60
   or 120 minutes) while connected.
-- Two routing modes, switchable without leaving the popup.
-- **Two-hop server chaining**: send traffic through a first server and then a
-  second exit server, with any protocol mix, in both TUN and system-proxy mode.
-  **Paste & chain** reads a link from the clipboard and adds it as the second hop
-  while connected, so another tunnel, WARP or a local proxy can be layered on top.
+- **Paste & connect / Paste & chain**: read a share link from the clipboard, add it
+  (or reuse an identical saved profile) and connect or chain it immediately.
 - **Connect health check**: after `sing-box` starts, the plugin probes the local
   mixed port with a real HTTP request. If no traffic gets through, the engine is
   stopped and the error box shows the reason (`tls_failed` for certificate/SNI
   mismatches, `no_internet` otherwise) with the engine log tail instead of a false
   “Connected”.
-- Connect on startup option and configurable local proxy port.
 - In-app setup for the two one-time steps: installing `sing-box` and granting the
   TUN permission.
 - English and Turkish UI; follows the Omarchy theme, light/dark tokens, font and
@@ -143,10 +158,18 @@ Proxy mode needs neither of these steps.
 - **Edit / delete.** Pencil opens the editor; the trash icon asks for an inline
   confirmation. Deleting the connected profile disconnects first.
 - **Settings.** *Connect on startup* tries to bring the tunnel up when the widget
-  loads. *Auto failover* rotates to the next server if the periodic health check
-  fails. *Auto IP rotation* changes the exit IP on a timer while connected.
+  loads. *Auto reconnect* brings the tunnel back if the engine exits unexpectedly.
+  *Auto failover* rotates to the next server if the periodic health check fails.
+  *Auto IP rotation* changes the exit IP on a timer while connected.
   *Local proxy port* (default `2080`, range 1024–65535) is the loopback HTTP/SOCKS5
-  listener in both modes.
+  listener in every mode. Network, DNS, MTU and split-routing changes are saved and,
+  when connected, restart the tunnel with the new configuration.
+- **Split routing.** Bypass domains (wildcards like `*.local.example` are accepted),
+  bypass IP/CIDR ranges and bypass process names go direct; blocked domains are
+  rejected while the tunnel is up.
+- **Backup & restore.** Export writes a single base64 text blob of every profile and
+  setting. Import merges new profiles (deduplicating by connection settings) or
+  replaces everything and disconnects first.
 
 ### Two-hop chain (optional)
 
@@ -188,6 +211,12 @@ with **Paste & chain**.
   never runs as root.
 - Do not run two TUN clients at once; routes and DNS will conflict.
 
+**Local only**
+
+- Runs `sing-box` with the same mixed (HTTP + SOCKS5) inbound on `127.0.0.1:<port>`
+  and leaves desktop proxy settings, environment files and routes untouched.
+- Useful when a single app or browser should use the tunnel through `127.0.0.1:<port>`.
+
 **System proxy**
 
 - Runs `sing-box` with a mixed (HTTP + SOCKS5) inbound on `127.0.0.1:<port>`.
@@ -208,7 +237,8 @@ with **Paste & chain**.
 ## Supported profiles and limits
 
 - Protocols: VLESS (including Reality and `xtls-rprx-vision` flow), VMess, Trojan,
-  Shadowsocks, Hysteria2, SOCKS5 (optional username/password, default port 1080).
+  Shadowsocks, Hysteria2, SOCKS5 (optional username/password, default port 1080) and
+  HTTP/HTTPS proxy (optional username/password, TLS for `https://` links).
 - Transports: `tcp`, `ws`, `grpc`, `http` (H2), `httpupgrade`.
 - TLS: SNI, ALPN, uTLS fingerprints (`chrome`, `firefox`, `edge`, `safari`, `360`,
   `qq`, `ios`, `android`, `random`, `randomized`), Reality public key + short ID,
@@ -229,7 +259,7 @@ with **Paste & chain**.
 | Profiles and settings | `~/.config/omarchy-omaproxy/config.json` | mode `0600`; contains server credentials in plain text, like any client configuration |
 | Runtime state | `~/.local/state/omarchy-omaproxy/state.json` | PID, mode, active and chain profile IDs, error, boot id |
 | Generated engine config | `~/.local/state/omarchy-omaproxy/sing-box.json` | removed on disconnect and on failed starts |
-| Engine log | `~/.local/state/omarchy-omaproxy/sing-box.log` | mode `0600`, truncated on each start |
+| Engine log | `~/.local/state/omarchy-omaproxy/sing-box.log` | mode `0600`, truncated on each start; shown in the Logs tab and error details |
 | Proxy env for future logins | `~/.config/environment.d/90-omarchy-omaproxy.conf` | exists only while a proxy-mode session is active |
 
 OmaProxy has no telemetry. It makes network requests only for features you use:
@@ -239,10 +269,17 @@ OmaProxy has no telemetry. It makes network requests only for features you use:
   `api.ipify.org`, **through the active tunnel**, and displays the result.
 - **Health check** sends a small HTTP request through the tunnel to detect dead
   connections.
-- **Latency test** performs a TCP connect to the selected server.
+- **Latency test** performs TCP connects to the selected server (4 probes per test).
+- **Speed test** downloads a 10 MB file from `speed.cloudflare.com` through the
+  active local proxy port and reports throughput, first-byte latency and elapsed time.
+- **Live connections and traffic** read the engine's local Clash API
+  (`127.0.0.1`, random free port recorded in runtime state) while connected.
+- **Diagnostics** only reads local engine, runtime, settings and log data; share
+  links, credentials and proxy passwords are not included.
 
-The generated DNS configuration uses Cloudflare `1.1.1.1` (plain DNS direct in proxy
-mode; DNS-over-HTTPS via the proxy in TUN mode).
+The generated DNS configuration uses the configured DNS server (default Cloudflare
+`1.1.1.1`; plain DNS direct outside TUN; DNS-over-HTTPS via the proxy in TUN mode)
+with the configured DNS strategy.
 
 ## Security notes
 
@@ -325,7 +362,12 @@ omarchy plugin validate .
 
 Files:
 
-- `BarWidget.qml` — bar mark, popup pages, process orchestration.
+- `BarWidget.qml` — bar mark, dashboard shell, popup navigation, process and timer
+  orchestration.
+- `PageDashboard.qml`, `PageServers.qml`, `PageChain.qml`, `PageImport.qml`,
+  `PageTools.qml`, `PageSettings.qml`, `PageLogs.qml` — dashboard pages.
+- `SectionCard.qml`, `MetricCard.qml`, `NavItem.qml`, `TrafficChart.qml`,
+  `Badge.qml` — dashboard building blocks.
 - `ProfileForm.qml` — manual server editor; `BoundDropdown.qml`, `FormLabel.qml`,
   `FormSwitch.qml`, `ErrorBanner.qml` — form building blocks.
 - `scripts/omaproxy` — profile storage, share-link parsing, sing-box config

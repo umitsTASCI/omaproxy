@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "io.github.umitstasci.omaproxy",
   "name": "OmaProxy",
-  "version": "1.3.0",
+  "version": "2.0.0",
   "author": "umitstasci",
   "license": "MIT",
-  "description": "Connect to VLESS, VMess, Trojan, Shadowsocks, Hysteria2 and SOCKS5 servers from the bar, alone or chained through two hops. Route all internet traffic through a sing-box TUN tunnel, or switch the desktop to a system proxy.",
+  "description": "Full VPN and proxy client for the bar: VLESS, VMess, Trojan, Shadowsocks, Hysteria2, SOCKS5 and HTTP(S) servers through sing-box. Large dashboard with live traffic, server groups, two-hop chaining, TUN/system/local routing, split routing, DNS/MTU, speed tests, latency probes, diagnostics, logs and backups.",
   "kinds": [
     "bar-widget"
   ],
@@ -14,7 +14,7 @@
   },
   "barWidget": {
     "displayName": "OmaProxy",
-    "description": "Server profiles, share-link and subscription import, favorites, search, exit-IP and health cards, full manual SNI/TLS/Reality/transport options, TUN or system-proxy mode, two-hop chaining, latency tests, auto IP rotation, failover and paste-and-connect.",
+    "description": "Dashboard with live traffic, server management, groups/sorting, share-link, subscription and backup import/export, two-hop chaining, TUN/system-proxy/local modes, split routing and blocking, DNS/MTU, latency probes, speed test, health checks, exit IP, live connections, diagnostics, logs, auto IP rotation, failover and paste-and-connect.",
     "category": "System",
     "allowMultiple": false,
     "defaultSection": "right"

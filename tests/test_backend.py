@@ -10,6 +10,7 @@ captured by a stub.
 """
 
 import base64
+import io
 import importlib.machinery
 import importlib.util
 import json
@@ -1269,6 +1270,448 @@ class FeatureTests(unittest.TestCase):
         settings = backend.load_config()["settings"]
         self.assertEqual(settings["rotate_minutes"], 0)
         self.assertEqual(settings["auto_failover"], False)
+
+
+class AdvancedFeatureTests(StateAndSystemTests):
+    def test_http_proxy_links_and_outbound(self):
+        profile = backend.normalize_profile(
+            backend.parse_link("http://user:p%40ss@proxy.example.net:8080#Office HTTP")
+        )
+        self.assertEqual(profile["type"], "http")
+        self.assertEqual(profile["name"], "Office HTTP")
+        self.assertEqual(profile["username"], "user")
+        self.assertEqual(profile["password"], "p@ss")
+        self.assertFalse(profile["tls"]["enabled"])
+        self.assertEqual(profile["transport"]["type"], "tcp")
+        outbound = backend.build_outbound(profile)
+        self.assertEqual(outbound["type"], "http")
+        self.assertEqual(outbound["username"], "user")
+        self.assertEqual(outbound["password"], "p@ss")
+        self.assertNotIn("tls", outbound)
+
+        secure = backend.normalize_profile(
+            backend.parse_link("https://proxy.example.net:8443?allowInsecure=1#TLS HTTP")
+        )
+        self.assertTrue(secure["tls"]["enabled"])
+        self.assertTrue(secure["tls"]["insecure"])
+        self.assertEqual(secure["tls"]["server_name"], "proxy.example.net")
+        self.assertTrue(backend.build_outbound(secure)["tls"]["enabled"])
+
+        # A bare URL without an explicit port is not accepted as a proxy link.
+        with self.assertRaises(ValueError):
+            backend.parse_link("http://example.com")
+        with self.assertRaises(ValueError):
+            backend.normalize_profile({
+                "type": "http", "server": "proxy.example.net", "server_port": 8080,
+                "password": "secret",
+            })
+
+        secure["id"] = "p-http"
+        self.save_profiles([profile, secure])
+        for item in backend.load_config()["profiles"]:
+            res = backend.cmd_export_link(item["id"])
+            self.assertTrue(res["ok"], res)
+            parsed = backend.normalize_profile(backend.parse_link(res["link"]))
+            self.assertEqual(
+                backend.profile_connection_key(item),
+                backend.profile_connection_key(parsed),
+                item["id"],
+            )
+
+    def test_group_and_duplicate_profile(self):
+        profile = backend.normalize_profile({
+            "type": "vless", "server": "example.com", "server_port": 443,
+            "uuid": "11111111-2222-3333-4444-555555555555", "tls": {"enabled": True},
+            "group": "Work", "favorite": True,
+        })
+        profile["id"] = "p-one"
+        profile["name"] = "Alpha"
+        self.save_profiles([profile], {"active_profile": "p-one"})
+        res = backend.cmd_duplicate_profile("p-one")
+        self.assertTrue(res["ok"], res)
+        added = res["added_id"]
+        self.assertNotEqual(added, "p-one")
+        cfg = backend.load_config()
+        self.assertEqual(len(cfg["profiles"]), 2)
+        copy = cfg["profiles"][1]
+        self.assertEqual(copy["id"], added)
+        self.assertEqual(copy["name"], "Alpha copy")
+        self.assertEqual(copy["group"], "Work")
+        self.assertFalse(copy["favorite"])
+        self.assertEqual(cfg["settings"]["active_profile"], "p-one")
+        missing = backend.cmd_duplicate_profile("p-missing")
+        self.assertEqual(missing["error"], "not_found")
+
+        with self.assertRaises(ValueError):
+            backend.normalize_profile({
+                "type": "vless", "server": "example.com", "server_port": 443,
+                "uuid": "11111111-2222-3333-4444-555555555555", "tls": {"enabled": True},
+                "group": "g" * 100,
+            })
+
+    def test_routing_dns_mtu_and_clash_configuration(self):
+        profile = self.profile("p-one", "One")
+        cfg = backend.build_singbox_config(
+            profile,
+            "proxy",
+            2080,
+            routing={"bypass_domains": ["bank.example", "local.example"], "block_domains": ["ads.example"]},
+            dns_server="9.9.9.9",
+            dns_strategy="ipv4_only",
+            mtu=1400,
+            clash_port=29090,
+        )
+        rules = cfg["route"]["rules"]
+        block = next(rule for rule in rules if rule.get("action") == "reject")
+        self.assertEqual(block["domain_suffix"], ["ads.example"])
+        bypass = next(rule for rule in rules if rule.get("outbound") == "direct" and "domain_suffix" in rule)
+        self.assertEqual(bypass["domain_suffix"], ["bank.example", "local.example"])
+        self.assertEqual(cfg["dns"]["servers"][0]["server"], "9.9.9.9")
+        self.assertEqual(cfg["dns"]["strategy"], "ipv4_only")
+        self.assertEqual(cfg["experimental"]["clash_api"]["external_controller"], "127.0.0.1:29090")
+        tun = backend.build_singbox_config(profile, "tun", 2080, mtu=1400)
+        self.assertEqual(tun["inbounds"][0]["mtu"], 1400)
+        self.assertEqual(tun["dns"]["servers"][1]["server"], "1.1.1.1")
+        local = backend.build_singbox_config(profile, "local", 2080)
+        self.assertEqual([i["type"] for i in local["inbounds"]], ["mixed"])
+        self.assertEqual(local["route"]["final"], "proxy")
+        self.assertNotIn("experimental", local)
+
+    def test_advanced_settings_validation_and_persistence(self):
+        self.save_profiles([self.profile("p-one", "One")], {"active_profile": "p-one"})
+        res = backend.cmd_settings(json.dumps({
+            "mode": "local",
+            "auto_reconnect": True,
+            "dns_server": "9.9.9.9",
+            "dns_strategy": "ipv6_only",
+            "mtu": 1400,
+            "bypass_domains": "bank.example, *.local.example, bad_host, -bad.example",
+            "block_domains": ["ads.example", "ads.example", "tracker.example"],
+        }))
+        self.assertTrue(res["ok"], res)
+        settings = backend.load_config()["settings"]
+        self.assertEqual(settings["mode"], "local")
+        self.assertTrue(settings["auto_reconnect"])
+        self.assertEqual(settings["dns_server"], "9.9.9.9")
+        self.assertEqual(settings["dns_strategy"], "ipv6_only")
+        self.assertEqual(settings["mtu"], 1400)
+        self.assertEqual(settings["bypass_domains"], ["bank.example", "local.example"])
+        self.assertEqual(settings["block_domains"], ["ads.example", "tracker.example"])
+        for bad in (
+            {"mtu": 100}, {"mtu": True}, {"mtu": "1400"},
+            {"dns_server": "bad host"}, {"dns_server": ""},
+            {"dns_strategy": "bogus"},
+            {"bypass_domains": 42},
+            {"auto_reconnect": "yes"},
+            {"mode": "bogus"},
+        ):
+            res = backend.cmd_settings(json.dumps(bad))
+            self.assertFalse(res["ok"], (bad, res))
+            self.assertEqual(res["error"], "invalid_input")
+
+        raw = json.loads(backend.CONFIG_FILE.read_text(encoding="utf-8"))
+        raw["settings"].update({
+            "mode": "local", "auto_reconnect": True, "dns_server": "1.1.1.1",
+            "dns_strategy": "prefer_ipv4", "mtu": 9000,
+            "bypass_domains": ["Example.COM", "*.example.com", "bad host"],
+            "block_domains": [],
+        })
+        backend.CONFIG_FILE.write_text(json.dumps(raw), encoding="utf-8")
+        loaded = backend.load_config()["settings"]
+        self.assertEqual(loaded["bypass_domains"], ["example.com"])
+        self.assertEqual(loaded["mode"], "local")
+
+    def test_duplicate_and_favorite_preserved_for_http(self):
+        profile = backend.normalize_profile({
+            "type": "http", "server": "proxy.example.net", "server_port": 8080,
+            "username": "user", "password": "secret@1",
+            "tls": {"enabled": True, "server_name": "proxy.example.net"},
+        })
+        profile["id"] = "p-http"
+        profile["name"] = "HTTP"
+        profile["favorite"] = True
+        self.save_profiles([profile])
+        res = backend.cmd_favorite_profile("p-http")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["favorite"], False)
+        res = backend.cmd_favorite_profile("p-http")
+        self.assertEqual(res["favorite"], True)
+        edited = {k: v for k, v in profile.items() if k not in ("favorite", "group")}
+        edited["group"] = "Home"
+        edited["name"] = "Edited"
+        res = backend.cmd_save_profile(json.dumps(edited))
+        self.assertTrue(res["ok"], res)
+        stored = backend.load_config()["profiles"][0]
+        self.assertEqual(stored["name"], "Edited")
+        self.assertEqual(stored["group"], "Home")
+        self.assertTrue(stored["favorite"])
+        self.assertEqual(len(stored["password"]), len("secret@1"))
+
+    def test_diagnostics_and_logs_do_not_leak_credentials(self):
+        profile = self.profile("p-one", "One")
+        profile["password"] = "super-secret-value"
+        profile["uuid"] = "11111111-2222-3333-4444-555555555555"
+        self.save_profiles([profile], {"active_profile": "p-one", "mode": "local"})
+        backend.LOG_FILE.write_text("line one\nline two\n" + "x" * 100 + "\n", encoding="utf-8")
+        res = backend.cmd_diagnostics()
+        self.assertTrue(res["ok"], res)
+        text = res["diagnostics"]
+        self.assertIn("OmaProxy", text)
+        self.assertIn("One", text)
+        self.assertNotIn("super-secret-value", text)
+        self.assertNotIn("11111111-2222-3333-4444-555555555555", text)
+        logs = backend.cmd_logs()
+        self.assertTrue(logs["ok"])
+        self.assertIn("line two", logs["log_tail"])
+        self.assertNotIn("super-secret-value", logs["log_tail"])
+
+    def test_connections_and_clash_get(self):
+        self.assertEqual(backend.cmd_connections()["error"], "not_connected")
+        original = backend.clash_get
+        try:
+            state = backend.default_state()
+            state.update({"running": True, "pid": os.getpid(), "port": 2080, "clash_port": 29090, "mode": "proxy"})
+            backend.write_state(state)
+            original_pid = backend.pid_matches
+            calls = []
+            def fake_get(port, path, timeout=3.0):
+                calls.append((port, path))
+                return {
+                    "connections": [
+                        {
+                            "id": "abcdef1234567890",
+                            "metadata": {
+                                "host": "example.com",
+                                "destinationIP": "93.184.216.34",
+                                "destinationPort": "443",
+                                "network": "tcp",
+                            },
+                            "download": 4096,
+                            "upload": 512,
+                            "chains": ["proxy", "chain-exit"],
+                            "rule": "Match",
+                        },
+                        {"id": "b"},
+                    ],
+                    "downloadTotal": 12345,
+                    "uploadTotal": 678,
+                }
+            backend.clash_get = fake_get
+            backend.pid_matches = lambda pid: True
+            try:
+                res = backend.cmd_connections()
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(res["active_connections"], 2)
+                self.assertEqual(res["download_total"], 12345)
+                self.assertEqual(res["upload_total"], 678)
+                self.assertEqual(len(res["items"]), 2)
+                first = res["items"][0]
+                self.assertEqual(first["host"], "example.com")
+                self.assertEqual(first["destination"], "93.184.216.34:443")
+                self.assertEqual(first["network"], "tcp")
+                self.assertEqual(first["download"], 4096)
+                self.assertEqual(first["upload"], 512)
+                self.assertEqual(first["chains"], "proxy, chain-exit")
+                self.assertEqual(res["items"][1]["host"], "")
+                self.assertEqual(calls, [(29090, "/connections")])
+                # status payload advertises the backend version
+                self.assertEqual(backend.build_status()["version"], backend.APP_VERSION)
+                backend.clash_get = lambda port, path, timeout=3.0: None
+                self.assertEqual(backend.cmd_connections()["error"], "not_connected")
+            finally:
+                backend.pid_matches = original_pid
+        finally:
+            backend.clash_get = original
+
+    def test_split_ip_and_process_lists_validation(self):
+        self.assertEqual(
+            backend.split_ip_list("10.0.0.0/8, 192.168.1.5, 10.0.0.0/8, bad, 2001:db8::1"),
+            ["10.0.0.0/8", "192.168.1.5/32", "2001:db8::1/128"],
+        )
+        self.assertEqual(
+            backend.split_process_list("telegram, spotify bad; curl"),
+            ["telegram", "spotify", "bad", "curl"],
+        )
+        with self.assertRaises(ValueError):
+            backend.split_ip_list(42)
+        with self.assertRaises(ValueError):
+            backend.split_process_list(42)
+
+        self.save_profiles([self.profile("p-one", "One")], {"active_profile": "p-one"})
+        res = backend.cmd_settings(json.dumps({"bypass_ips": "10.0.0.0/8, bogus", "bypass_processes": ["steam", "bad name"]}))
+        self.assertTrue(res["ok"], res)
+        settings = backend.load_config()["settings"]
+        self.assertEqual(settings["bypass_ips"], ["10.0.0.0/8"])
+        self.assertEqual(settings["bypass_processes"], ["steam"])
+        cfg = backend.build_singbox_config(
+            self.profile("p-one", "One"), "tun", 2080,
+            routing={
+                "bypass_domains": [], "block_domains": [],
+                "bypass_ips": ["10.0.0.0/8"], "bypass_processes": ["steam"],
+            },
+        )
+        rules = cfg["route"]["rules"]
+        self.assertIn({"ip_cidr": ["10.0.0.0/8"], "outbound": "direct"}, rules)
+        self.assertIn({"process_name": ["steam"], "outbound": "direct"}, rules)
+
+    def test_backup_export_import_merge_and_replace(self):
+        p1 = self.profile("p-one", "One")
+        p1["group"] = "Work"
+        p1["favorite"] = True
+        self.save_profiles([p1], {"active_profile": "p-one", "mode": "local", "mtu": 1400})
+        exported = backend.cmd_backup_export()
+        self.assertTrue(exported["ok"], exported)
+        self.assertEqual(exported["profile_count"], 1)
+        raw = base64.b64decode(exported["backup"])
+        payload = json.loads(raw)
+        self.assertEqual(payload["config"]["settings"]["mtu"], 1400)
+        self.assertEqual(payload["config"]["profiles"][0]["group"], "Work")
+
+        # Merge adds a new profile and skips the duplicate.
+        p2 = self.profile("p-two", "Two")
+        p2["server_port"] = 4443
+        backup_data = base64.b64encode(json.dumps({"config": {
+            "profiles": [p1, p2, {"type": "vless", "server": "", "server_port": 1}],
+            "settings": {"mtu": 1200},
+        }}).encode()).decode()
+        merged = backend.import_backup_text(backup_data, False)
+        self.assertTrue(merged["ok"], merged)
+        self.assertEqual(merged["added_count"], 1)
+        self.assertEqual(merged["skipped_count"], 2)
+        self.assertEqual(merged["config"]["settings"]["mtu"], 1400)
+        self.assertEqual(len(merged["config"]["profiles"]), 2)
+        merged_ids = {item["id"] for item in merged["config"]["profiles"]}
+        self.assertIn("p-two", merged_ids)
+        # Merge is idempotent on the connection key.
+        again = backend.import_backup_text(json.dumps({"profiles": [p2]}), False)
+        self.assertTrue(again["ok"], again)
+        self.assertEqual(again["added_count"], 0)
+
+        # Replace restores the backup settings and drops extra profiles.
+        replace_data = json.dumps({"config": {
+            "profiles": [p1],
+            "settings": {"active_profile": "p-one", "mode": "proxy", "port": 2099, "mtu": 1300,
+                         "bypass_ips": ["10.0.0.0/8"], "dns_server": "9.9.9.9"},
+        }})
+        replaced = backend.import_backup_text(replace_data, True)
+        self.assertTrue(replaced["ok"], replaced)
+        self.assertTrue(replaced["restored"])
+        self.assertEqual(len(replaced["config"]["profiles"]), 1)
+        self.assertEqual(replaced["config"]["settings"]["mode"], "proxy")
+        self.assertEqual(replaced["config"]["settings"]["port"], 2099)
+        self.assertEqual(replaced["config"]["settings"]["mtu"], 1300)
+        self.assertEqual(replaced["config"]["settings"]["bypass_ips"], ["10.0.0.0/8"])
+
+        bad = backend.import_backup_text("not a backup", False)
+        self.assertFalse(bad["ok"])
+        self.assertEqual(bad["error"], "invalid_input")
+        all_invalid = backend.import_backup_text(json.dumps({"profiles": [{"type": "nope"}]}), True)
+        self.assertFalse(all_invalid["ok"])
+        self.assertEqual(all_invalid["error"], "invalid_input")
+
+    def test_subscription_accepts_http_proxy_links(self):
+        raw = b"http://user:pass@proxy.example:8080#HTTP\nhttps://proxy2.example:8443#HTTPS\nnot a link\n"
+        links = backend.decode_subscription_links(raw)
+        self.assertEqual(len(links), 2)
+        self.assertEqual(backend.parse_link(links[0])["type"], "http")
+
+    def test_ping_returns_latency_stats_and_errors(self):
+        self.save_profiles([self.profile("p-one", "One")], {"active_profile": "p-one"})
+        original = backend.socket.create_connection
+        calls = []
+        class FakeSock:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+        def fake_connect(address, timeout=None):
+            calls.append(address)
+            return FakeSock()
+        backend.socket.create_connection = fake_connect
+        try:
+            res = backend.cmd_ping("p-one")
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(len(calls), 4)
+            self.assertEqual(res["loss_percent"], 0)
+            self.assertIn("jitter_ms", res)
+            self.assertGreaterEqual(res["latency_ms"], 0)
+            self.assertEqual(len(res["samples"]), 4)
+        finally:
+            backend.socket.create_connection = original
+        backend.socket.create_connection = lambda *a, **k: (_ for _ in ()).throw(OSError("refused"))
+        try:
+            fail = backend.cmd_ping("p-one")
+            self.assertFalse(fail["ok"])
+            self.assertEqual(fail["error"], "test_failed")
+            missing = backend.cmd_ping("p-missing")
+            self.assertEqual(missing["error"], "not_found")
+        finally:
+            backend.socket.create_connection = original
+
+
+    def test_speed_test_requires_tunnel_and_computes_mbps(self):
+        self.save_profiles([self.profile("p-one", "One")], {"active_profile": "p-one"})
+        self.assertEqual(backend.cmd_speed_test()["error"], "not_connected")
+        state = backend.default_state()
+        state.update({"running": True, "pid": 9001, "port": 2080, "mode": "local"})
+        backend.write_state(state)
+        original_pid = backend.pid_matches
+        original_dl = backend.http_download_via_proxy
+        backend.pid_matches = lambda pid: True
+        backend.http_download_via_proxy = lambda port, url, timeout=12.0: (10_000_000, 2.0, 180)
+        try:
+            res = backend.cmd_speed_test()
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["mbps"], 40.0)
+            self.assertEqual(res["bytes"], 10_000_000)
+            self.assertEqual(res["seconds"], 2.0)
+            self.assertEqual(res["latency_ms"], 180)
+            backend.http_download_via_proxy = lambda port, url, timeout=12.0: None
+            fail = backend.cmd_speed_test()
+            self.assertFalse(fail["ok"])
+            self.assertEqual(fail["error"], "test_failed")
+        finally:
+            backend.http_download_via_proxy = original_dl
+            backend.pid_matches = original_pid
+
+    def test_main_diagnostics_dispatch_returns(self):
+        # Diagnostics is dispatched outside the main lock wrapper; calling it
+        # with the lock already held would deadlock the flock.
+        res = backend.main(["omaproxy", "diagnostics"])
+        self.assertTrue(res["ok"], res)
+        self.assertIn("OmaProxy", res["diagnostics"])
+        self.assertIn("profiles:", res["diagnostics"])
+
+    def test_backup_import_reads_one_stdin_line(self):
+        self.save_profiles([self.profile("p-one", "One")], {"active_profile": "p-one"})
+        exported = backend.cmd_backup_export()
+        self.assertTrue(exported["ok"], exported)
+        line = exported["backup"] + "\r\n"
+
+        class FakeStdin:
+            def __init__(self, data):
+                self.buffer = io.BytesIO(data)
+
+        original = backend.sys.stdin
+        try:
+            backend.sys.stdin = FakeStdin(line.encode("ascii"))
+            merged = backend.cmd_backup_import("merge")
+            self.assertTrue(merged["ok"], merged)
+            self.assertEqual(merged["added_count"], 0)
+            self.assertEqual(merged["skipped_count"], 1)
+            backend.sys.stdin = FakeStdin(line.encode("ascii"))
+            restored = backend.cmd_backup_import("replace")
+            self.assertTrue(restored["ok"], restored)
+            self.assertTrue(restored["restored"])
+            self.assertEqual(len(restored["config"]["profiles"]), 1)
+            backend.sys.stdin = FakeStdin(b"garbage\n")
+            bad = backend.cmd_backup_import("merge")
+            self.assertFalse(bad["ok"])
+            self.assertEqual(bad["error"], "invalid_input")
+            backend.sys.stdin = FakeStdin(b"")
+            empty = backend.cmd_backup_import("replace")
+            self.assertFalse(empty["ok"])
+            self.assertEqual(empty["error"], "invalid_input")
+        finally:
+            backend.sys.stdin = original
 
 
 if __name__ == "__main__":

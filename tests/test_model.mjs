@@ -284,4 +284,155 @@ function profile(overrides = {}) {
   assert.equal(M.errorKey("export_failed"), "error.export_failed")
 }
 
+// ---- advanced settings, HTTP profiles, groups/sort, traffic, tools and backup
+{
+  // new settings defaults and normalization
+  const defaults = M.defaultSettings()
+  assert.equal(defaults.auto_reconnect, false)
+  assert.equal(defaults.dns_server, "1.1.1.1")
+  assert.equal(defaults.dns_strategy, "prefer_ipv4")
+  assert.equal(defaults.mtu, 9000)
+  assert.deepEqual(Array.from(defaults.bypass_domains), [])
+  assert.deepEqual(Array.from(defaults.bypass_ips), [])
+  assert.deepEqual(Array.from(defaults.bypass_processes), [])
+  assert.deepEqual(Array.from(defaults.block_domains), [])
+  const cfg = M.normalizeConfig({
+    profiles: [profile({ id: "p-http", type: "http", username: "u", password: "p", group: "Work", server: "proxy.example", server_port: 8080 })],
+    settings: {
+      mode: "local", auto_reconnect: true, dns_server: "9.9.9.9", dns_strategy: "ipv4_only", mtu: 1400,
+      bypass_domains: "bank.example, *.local.example bank.example",
+      bypass_ips: "10.0.0.0/8, 192.168.1.10 bogus",
+      bypass_processes: "steam, curl, bad!name",
+      block_domains: ["ads.example", "tracker.example"]
+    }
+  })
+  assert.equal(cfg.settings.mode, "local")
+  assert.equal(cfg.settings.auto_reconnect, true)
+  assert.equal(cfg.settings.dns_strategy, "ipv4_only")
+  assert.equal(cfg.settings.mtu, 1400)
+  assert.deepEqual(Array.from(cfg.settings.bypass_domains), ["bank.example", "local.example"])
+  assert.deepEqual(Array.from(cfg.settings.bypass_ips), ["10.0.0.0/8", "192.168.1.10"])
+  assert.deepEqual(Array.from(cfg.settings.bypass_processes), ["steam", "curl"])
+  assert.deepEqual(Array.from(cfg.settings.block_domains), ["ads.example", "tracker.example"])
+  assert.equal(cfg.profiles[0].group, "Work")
+  assert.equal(cfg.profiles[0].type, "http")
+
+  // HTTP capability helpers
+  assert.equal(M.PROTOCOLS.includes("http"), true)
+  assert.equal(M.MODES.includes("local"), true)
+  assert.equal(M.supportsUsername("http"), true)
+  assert.equal(M.supportsPassword("http"), true)
+  assert.equal(M.supportsTls("http"), true)
+  assert.equal(M.forcesTls("http"), false)
+  assert.equal(M.supportsTransport("http"), false)
+  assert.equal(M.protocolLabel("http"), "HTTP")
+
+  // group filter and sort modes
+  const list = [
+    profile({ id: "p-one", name: "Zeta", type: "vless", group: "Work" }),
+    profile({ id: "p-two", name: "Alpha", type: "socks", group: "Home" }),
+    profile({ id: "p-three", name: "Beta", type: "http", group: "" })
+  ]
+  assert.deepEqual(Array.from(M.filterProfiles(list, "", "name"), p => p.id), ["p-two", "p-three", "p-one"])
+  assert.deepEqual(Array.from(M.filterProfiles(list, "", "protocol"), p => p.id), ["p-three", "p-two", "p-one"])
+  assert.deepEqual(Array.from(M.filterProfiles(list, "", "favorites", {}, "Work"), p => p.id), ["p-one"])
+  assert.deepEqual(Array.from(M.filterProfiles(list, "", "favorites", {}, "#none"), p => p.id), ["p-three"])
+  assert.deepEqual(Array.from(M.filterProfiles(list, "", "latency", { "p-one": { ms: 120 }, "p-three": { ms: 45 } }, ""), p => p.id), ["p-three", "p-one", "p-two"])
+  assert.equal(M.profileMatches(list[2], "http"), true)
+  assert.equal(M.profileMatches(list[0], "work"), true)
+
+  // traffic stream line parser
+  assert.deepEqual(Object.assign({}, M.parseTrafficLine('{"up":12,"down":345}')), { up: 12, down: 345 })
+  assert.equal(M.parseTrafficLine("not json"), null)
+  assert.equal(M.parseTrafficLine('{"up":-1,"down":2}'), null)
+  assert.equal(M.trafficRate(1000, 400, 2), 300)
+  assert.equal(M.trafficRate(100, 400, 2), 0)
+  assert.equal(M.trafficRate(100, 400, 0), 0)
+
+  // connections with item summaries
+  const conn = M.parseConnections(JSON.stringify({
+    ok: true,
+    active_connections: 2,
+    download_total: 4096,
+    upload_total: 128,
+    items: [{ id: "a", host: "example.com", destination: "93.184.216.34:443", network: "tcp", download: 100, upload: 20, chains: "proxy, chain", rule: "Match" }]
+  }))
+  assert.equal(conn.active, 2)
+  assert.equal(conn.download_total, 4096)
+  assert.equal(conn.items.length, 1)
+  assert.equal(conn.items[0].host, "example.com")
+  assert.equal(conn.items[0].chains, "proxy, chain")
+  assert.equal(M.parseConnections(JSON.stringify({ ok: false, error: "not_connected" })), null)
+
+  // diagnostics, logs, speed test, backup export
+  assert.equal(M.parseDiagnostics(JSON.stringify({ ok: true, diagnostics: "hello" })).diagnostics, "hello")
+  assert.equal(M.parseDiagnostics(JSON.stringify({ ok: true, diagnostics: "" })), null)
+  assert.equal(M.parseLogs(JSON.stringify({ ok: true, log_tail: "line one" })).log_tail, "line one")
+  const speed = M.parseSpeedTest(JSON.stringify({ ok: true, mbps: 42.567, bytes: 10000000, seconds: 1.9, latency_ms: 120 }))
+  assert.equal(speed.mbps, 42.57)
+  assert.equal(speed.bytes, 10000000)
+  assert.equal(speed.seconds, 1.9)
+  assert.equal(speed.latency_ms, 120)
+  const speedFail = M.parseSpeedTest(JSON.stringify({ ok: false, error: "not_connected" }))
+  assert.equal(speedFail.ok, false)
+  assert.equal(speedFail.error, "not_connected")
+  const exported = M.parseBackupExport(JSON.stringify({ ok: true, backup: "QUJDREVGRw==", profile_count: 3 }))
+  assert.equal(exported.backup, "QUJDREVGRw==")
+  assert.equal(exported.profile_count, 3)
+  assert.equal(M.parseBackupExport(JSON.stringify({ ok: true, backup: "not base64!" })), null)
+  assert.equal(M.parseBackupExport(JSON.stringify({ ok: false, error: "x" })), null)
+
+  // ping stats
+  const ping = M.parsePing(JSON.stringify({
+    ok: true, profile_id: "p-one", latency_ms: 23, min_ms: 21, max_ms: 30, avg_ms: 25,
+    jitter_ms: 4, loss_percent: 25, samples: [21, -1, 30, 23]
+  }))
+  assert.equal(ping.ok, true)
+  assert.equal(ping.ms, 23)
+  assert.equal(ping.jitter_ms, 4)
+  assert.equal(ping.loss_percent, 25)
+  assert.equal(ping.samples.length, 4)
+  assert.equal(ping.samples[1], -1)
+  const pingFail = M.parsePing(JSON.stringify({ ok: false, error: "timeout" }))
+  assert.equal(pingFail.ok, false)
+  assert.equal(pingFail.error, "timeout")
+
+  // formatting helpers
+  assert.equal(M.formatBytes(0), "0 B")
+  assert.equal(M.formatBytes(1536), "1.50 KB")
+  assert.equal(M.formatBytes(1048576, true), "1.00 MB/s")
+  assert.equal(M.flagEmoji("TR"), "\u{1F1F9}\u{1F1F7}")
+  assert.equal(M.flagEmoji("b1"), "")
+  assert.equal(M.flagEmoji(""), "")
+  assert.equal(M.modeLabel("proxy"), "proxy")
+  assert.equal(M.modeLabel("local"), "local")
+  assert.equal(M.modeLabel("anything"), "tun")
+  assert.equal(M.interfaceKind({ type: "http" }), "HTTP")
+  assert.equal(M.interfaceKind({ type: "socks" }), "SOCKS5")
+  assert.equal(M.interfaceKind({ type: "vless" }), "VPN")
+
+  // new payload flags survive parsing
+  const payload = M.parsePayload(JSON.stringify({
+    ok: true, version: "2.0.0", restored: true, added_count: 2, skipped_count: 1,
+    config: { profiles: [], settings: {} }, runtime: {}, engine: {}
+  }))
+  assert.equal(payload.version, "2.0.0")
+  assert.equal(payload.restored, true)
+  assert.equal(payload.added_count, 2)
+  assert.equal(payload.skipped_count, 1)
+  assert.equal(payload.has_status, true)
+}
+
+// ---- new UI and error keys exist in both catalogs
+{
+  const en = JSON.parse(fs.readFileSync(path.join(root, "i18n/en.json"), "utf8"))
+  const tr = JSON.parse(fs.readFileSync(path.join(root, "i18n/tr.json"), "utf8"))
+  for (const key of ["nav.dashboard", "nav.servers", "nav.chain", "nav.import", "nav.tools", "nav.settings", "nav.logs", "dash.traffic_title", "tools.speed_title", "tools.connections_title", "tools.diagnostics_title", "logs.title", "settings.dns_server", "settings.mtu", "settings.bypass_ips", "settings.block_domains", "backup.title", "servers.duplicate", "sort.latency", "groups.none", "form.group", "error.not_connected", "error.exit_ip_failed", "notice.backup_merged", "notice.chain_swapped", "tools.ping_summary"]) {
+    assert.ok(en[key], `missing English string ${key}`)
+    assert.ok(tr[key], `missing Turkish string ${key}`)
+  }
+  assert.equal(M.errorKey("not_connected"), "error.not_connected")
+  assert.equal(M.errorKey("exit_ip_failed"), "error.exit_ip_failed")
+}
+
 console.log("Model.js tests passed")
