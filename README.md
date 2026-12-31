@@ -52,13 +52,13 @@ It works like a small desktop VPN client:
 From the Omarchy plugin marketplace, or with the Omarchy CLI:
 
 ```bash
-omarchy plugin add https://github.com/umitsTASCI/omarchy-omaproxy --enable
+omarchy plugin add https://github.com/umitsTASCI/omaproxy --enable
 ```
 
 For a manual checkout:
 
 ```bash
-git clone https://github.com/umitsTASCI/omarchy-omaproxy \
+git clone https://github.com/umitsTASCI/omaproxy \
   ~/.config/omarchy/plugins/io.github.umitstasci.omaproxy
 omarchy plugin validate ~/.config/omarchy/plugins/io.github.umitstasci.omaproxy
 omarchy bar put io.github.umitstasci.omaproxy --section right
