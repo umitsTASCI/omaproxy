@@ -110,6 +110,36 @@ function profile(overrides = {}) {
     config: { profiles: [], settings: {} }, runtime: {}, engine: {}
   }))
   assert.equal(added.added_id, "p-new-1")
+
+  // ---- chain profile normalization (settings + runtime)
+  assert.equal(M.defaultSettings().chain_profile, "")
+  assert.equal(M.defaultRuntime().chain_profile_id, "")
+  const chained = M.parsePayload(JSON.stringify({
+    ok: true,
+    config: {
+      profiles: [profile(), { ...profile(), id: "p-chain" }],
+      settings: { mode: "tun", port: 2080, active_profile: "p-abc_123", chain_profile: "p-chain", auto_connect: false }
+    },
+    runtime: {
+      running: true, mode: "tun", profile_id: "p-abc_123", chain_profile_id: "p-chain",
+      port: 2080, pid: 42, started_at: 1, error: "", error_detail: "", system_proxy_applied: false
+    },
+    engine: {}
+  }))
+  assert.equal(chained.ok, true)
+  assert.equal(chained.config.settings.chain_profile, "p-chain")
+  assert.equal(chained.runtime.chain_profile_id, "p-chain")
+  // chain equal to active, missing, or malformed is dropped
+  for (const chain of ["p-abc_123", "p-gone", "bad id", ""]) {
+    const parsed = M.parsePayload(JSON.stringify({
+      ok: true,
+      config: { profiles: [profile()], settings: { mode: "tun", port: 2080, active_profile: "p-abc_123", chain_profile: chain } },
+      runtime: { chain_profile_id: chain }, engine: {}
+    }))
+    assert.equal(parsed.config.settings.chain_profile, "", `chain ${JSON.stringify(chain)} should be dropped`)
+    // runtime ids pass through cleanId(), which strips characters outside the id alphabet
+    assert.equal(parsed.runtime.chain_profile_id, chain === "bad id" ? "badid" : chain)
+  }
 }
 
 // ---- error mapping and catalogs
@@ -122,10 +152,14 @@ function profile(overrides = {}) {
     assert.ok(tr[key], `missing Turkish string for ${code} (${key})`)
   }
   assert.equal(M.errorKey("tun_cap_missing"), "error.tun_cap_missing")
+  assert.equal(M.errorKey("chain_missing"), "error.chain_missing")
   assert.equal(M.errorKey("<script>"), "error.generic")
   assert.equal(M.errorKey(""), "")
   for (const key of ["notice.added", "notice.saved", "notice.deleted", "notice.installed", "notice.cap_granted", "settings.port_applied"]) {
     assert.ok(en[key] && tr[key], `missing notice string ${key}`)
+  }
+  for (const key of ["chain.title", "chain.second", "chain.off", "chain.desc", "chain.active_desc", "chain.first_tag", "chain.second_tag", "error.chain_missing"]) {
+    assert.ok(en[key] && tr[key], `missing chain string ${key}`)
   }
   for (const key of Object.keys(en)) {
     const placeholders = (s) => (s.match(/%\d/g) || []).sort().join(",")

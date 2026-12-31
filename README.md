@@ -25,6 +25,8 @@ It works like a small desktop VPN client:
 - Multiple saved profiles, one-click switching (also while connected), inline edit
   and delete confirmation, per-server TCP latency check.
 - Two routing modes, switchable without leaving the popup.
+- **Two-hop server chaining**: send traffic through a first server and then a
+  second exit server, with any protocol mix, in both TUN and system-proxy mode.
 - Connect on startup option and configurable local proxy port.
 - In-app setup for the two one-time steps: installing `sing-box` and granting the
   TUN permission.
@@ -103,6 +105,26 @@ Proxy mode needs neither of these steps.
   loads. The *Local proxy port* (default `2080`, range 1024–65535) is the loopback
   HTTP/SOCKS5 listener in both modes.
 
+### Two-hop chain (optional)
+
+With two or more saved servers, the **Chain (two hops)** card lets you pick a
+second server. Traffic then goes through the selected server (1st hop), through
+the chained server (2nd hop, the exit), and out to the internet. Both TUN and
+system-proxy modes support chaining.
+
+- **Off — single server** disables the chain; the selected server is used alone.
+- The selected server row is tagged **1st hop** and the chained server row is
+  tagged **2nd hop · exit**.
+- Selecting the exit server row while it is chained swaps the two hops.
+- Changing the chain while connected reconnects through the new route; changing
+  it while disconnected saves it for the next connection.
+- The two hops must be different profiles and may use different protocols.
+- Deleting the first hop stops the engine if it was running and promotes the
+  exit server to a standalone profile. Deleting the exit only removes the chain
+  link and leaves the first hop as the active server.
+- Speed is limited by the slower of the two hops, and their latencies add up.
+  There is no artificial bandwidth limit in the plugin.
+
 ### Modes
 
 **Full tunnel (TUN)**
@@ -113,6 +135,8 @@ Proxy mode needs neither of these steps.
   `169.254.0.0/16`, `127.0.0.0/8`, `fc00::/7`, `fe80::/10`, `::1/128`.
 - Keeps the local HTTP/SOCKS5 listener on `127.0.0.1:<port>` for apps that prefer an
   explicit proxy.
+- Uses a 9000-byte MTU and sing-box's `system` network stack for low per-packet
+  overhead and high throughput.
 - Runs `sing-box` as your user with only the granted capability; the widget itself
   never runs as root.
 - Do not run two TUN clients at once; routes and DNS will conflict.
@@ -120,6 +144,8 @@ Proxy mode needs neither of these steps.
 **System proxy**
 
 - Runs `sing-box` with a mixed (HTTP + SOCKS5) inbound on `127.0.0.1:<port>`.
+- In proxy mode protocol sniffing is skipped because HTTP/SOCKS5 clients already
+  send the destination, keeping per-connection work minimal.
 - Sets `org.gnome.system.proxy` to manual for HTTP/HTTPS/SOCKS/FTP (GTK apps and
   browsers that follow the desktop proxy).
 - Sets `http_proxy`, `https_proxy`, `all_proxy` (and uppercase variants) plus
@@ -144,13 +170,17 @@ Proxy mode needs neither of these steps.
   xhttp/splithttp, kcp, quic transports. Links using them are rejected with an error.
 - `xtls-rprx-vision` flow requires TCP transport and TLS/Reality; the editor and
   backend enforce this.
+- Chains are limited to two hops. Both hops must use a supported protocol and
+  profile; any protocol mix works, and the exit is dialled through the first hop
+  using sing-box `detour`. Every hop must pass its own handshake, so wrong
+  credentials or TLS settings on either hop break connectivity.
 
 ## Where data lives
 
 | What | Path | Notes |
 | --- | --- | --- |
 | Profiles and settings | `~/.config/omarchy-omaproxy/config.json` | mode `0600`; contains server credentials in plain text, like any client configuration |
-| Runtime state | `~/.local/state/omarchy-omaproxy/state.json` | PID, mode, error, boot id |
+| Runtime state | `~/.local/state/omarchy-omaproxy/state.json` | PID, mode, active and chain profile IDs, error, boot id |
 | Generated engine config | `~/.local/state/omarchy-omaproxy/sing-box.json` | removed on disconnect and on failed starts |
 | Engine log | `~/.local/state/omarchy-omaproxy/sing-box.log` | mode `0600`, truncated on each start |
 | Proxy env for future logins | `~/.config/environment.d/90-omarchy-omaproxy.conf` | exists only while a proxy-mode session is active |
@@ -193,6 +223,10 @@ TUN mode). The latency button performs a TCP connect to your selected server.
   uses the normal routing table.
 - **Reality fails** — check the public key, short ID, SNI and fingerprint; Reality
   needs a TLS/Reality profile and TCP transport (Vision flow optional).
+- **Chained connection fails** — set the chain to *Off* and test each server on its
+  own first. Wrong credentials, expired TLS settings or an unreachable hop breaks
+  the whole chain; check the engine log tail in the error box. Also check that the
+  two hops are different profiles.
 - **Port already in use** — change *Local proxy port* under Settings.
 
 ## Removal

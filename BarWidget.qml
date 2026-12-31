@@ -54,16 +54,41 @@ BarWidget {
   property string actionStdout: ""
   property string actionStderr: ""
 
+  function profileById(id) {
+    var list = root.profiles
+    for (var i = 0; i < list.length; i++)
+      if (list[i].id === id) return list[i]
+    return null
+  }
+
+  function profileNameOrId(id) {
+    var profile = root.profileById(id)
+    return profile ? profile.name : (id || "")
+  }
+
   // ---- derived backend state
   readonly property var profiles: root.appConfig.profiles
   readonly property var appSettings: root.appConfig.settings
   readonly property string routeMode: root.appSettings.mode === "proxy" ? "proxy" : "tun"
   readonly property string activeProfileId: root.appSettings.active_profile || ""
-  readonly property var activeProfile: {
+  readonly property var activeProfile: root.profileById(root.activeProfileId)
+  readonly property string chainProfileId: root.appSettings.chain_profile || ""
+  readonly property var chainProfile: root.profileById(root.chainProfileId)
+  readonly property bool chainActive: root.chainProfileId !== "" && root.chainProfile !== null
+    && root.activeProfile !== null && root.chainProfileId !== root.activeProfileId
+  readonly property var chainOptions: {
+    var options = [{ value: "", label: strings.t("chain.off") }]
     var list = root.profiles
-    for (var i = 0; i < list.length; i++)
-      if (list[i].id === root.activeProfileId) return list[i]
-    return null
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].id === root.activeProfileId) continue
+      options.push({ value: list[i].id, label: list[i].name })
+    }
+    return options
+  }
+  readonly property string routeName: {
+    if (!root.activeProfile) return ""
+    if (root.chainActive) return root.activeProfile.name + " \u2192 " + root.chainProfile.name
+    return root.activeProfile.name
   }
   readonly property bool connected: root.runState.running === true
   readonly property bool working: root.busy || root.resumeInFlight
@@ -80,16 +105,19 @@ BarWidget {
   readonly property string connectedModeLabel: root.runState.mode === "proxy" ? strings.t("mode.proxy_short") : strings.t("mode.tun_short")
   readonly property string connectedName: {
     var id = root.runState.profile_id
-    var list = root.profiles
-    for (var i = 0; i < list.length; i++)
-      if (list[i].id === id) return list[i].name
-    if (root.activeProfile) return root.activeProfile.name
-    return id
+    var name = root.profileNameOrId(id)
+    if (name === "" && root.activeProfile) name = root.activeProfile.name
+    var chainId = root.runState.chain_profile_id
+    if (chainId !== "" && chainId !== id) {
+      var chainName = root.profileNameOrId(chainId)
+      if (chainName !== "") name += " \u2192 " + chainName
+    }
+    return name
   }
 
   readonly property string headerSubtitle: {
     if (root.connected) return strings.t("status.via").arg(root.connectedName).arg(root.connectedModeLabel)
-    if (root.activeProfile) return strings.t("status.via").arg(root.activeProfile.name).arg(root.modeLabel)
+    if (root.activeProfile) return strings.t("status.via").arg(root.routeName).arg(root.modeLabel)
     return strings.t("connect.no_profile")
   }
 
@@ -320,8 +348,21 @@ BarWidget {
   function selectProfile(id) {
     if (root.busy || typeof id !== "string" || id === "") return
     root.deleteConfirmId = ""
-    if (root.connected) root.runAction("select", ["up", JSON.stringify({ profile_id: id })], 25000, "")
-    else root.runAction("settings", ["settings", JSON.stringify({ active_profile: id })], 10000, "")
+    var overrides = { profile_id: id }
+    // Picking the exit server as active reverses the chain instead of
+    // dropping into an invalid state where both hops are the same profile.
+    if (root.chainActive && id === root.chainProfileId && root.activeProfileId !== "")
+      overrides.chain_profile = root.activeProfileId
+    if (root.connected) root.runAction("select", ["up", JSON.stringify(overrides)], 25000, "")
+    else root.runAction("settings", ["settings", JSON.stringify(overrides)], 10000, "")
+  }
+
+  function setChain(id) {
+    if (root.busy || typeof id !== "string") return
+    if (id !== "" && (id === root.activeProfileId || root.profileById(id) === null)) return
+    if (id === root.chainProfileId) return
+    if (root.connected) root.runAction("select", ["up", JSON.stringify({ chain_profile: id })], 25000, "")
+    else root.runAction("settings", ["settings", JSON.stringify({ chain_profile: id })], 10000, "")
   }
 
   function addLink() {
@@ -595,6 +636,82 @@ BarWidget {
           }
         }
 
+        // Two-hop chain: the selected server is the first hop, this dropdown
+        // picks the second hop (the exit). TUN and proxy modes both chain.
+        BorderSurface {
+          visible: root.profiles.length >= 2
+          width: parent.width
+          height: chainCol.implicitHeight + Style.space(20)
+          color: Style.normalFillFor(root.popupFg, root.accent)
+          borderSpec: Border.controlSpec("normal", root.popupFg, root.accent)
+          radius: Style.cornerRadius
+
+          Column {
+            id: chainCol
+            x: Style.space(10)
+            width: parent.width - Style.space(20)
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(6)
+
+            Row {
+              width: parent.width
+              spacing: Style.space(6)
+
+              Text {
+                id: chainIcon
+                textFormat: Text.PlainText
+                text: "\u{F0339}"
+                color: root.chainActive ? root.accent : root.popupFg
+                font.family: Style.font.family
+                font.pixelSize: Style.font.body
+                anchors.verticalCenter: parent.verticalCenter
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                text: strings.t("chain.title")
+                color: root.popupFg
+                font.family: Style.font.family
+                font.pixelSize: Style.font.body
+                font.bold: true
+                width: parent.width - chainIcon.width - parent.spacing
+                elide: Text.ElideRight
+                anchors.verticalCenter: parent.verticalCenter
+              }
+            }
+
+            FormLabel {
+              text: strings.t("chain.second")
+              width: parent.width
+            }
+
+            BoundDropdown {
+              width: parent.width
+              showLabel: false
+              modelValue: root.chainProfileId
+              options: root.chainOptions
+              foreground: root.popupFg
+              background: Commons.Color.popups.background
+              popupBorder: Commons.Color.popups.border
+              accent: root.accent
+              fontFamily: Style.font.family
+              onChanged: function (value) { root.setChain(value) }
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              text: root.chainActive
+                ? strings.t("chain.active_desc").arg(root.activeProfile.name).arg(root.chainProfile.name)
+                : strings.t("chain.desc")
+              color: root.chainActive ? root.accent : root.dim
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+              width: parent.width
+              wrapMode: Text.WordWrap
+            }
+          }
+        }
+
         // One-time engine setup (install or TUN capability)
         BorderSurface {
           visible: root.engineNeedsSetup
@@ -773,7 +890,9 @@ BarWidget {
             required property var modelData
             readonly property string profId: modelData.id
             readonly property bool isActive: modelData.id === root.activeProfileId
-            readonly property bool isConnected: root.connected && root.runState.profile_id === modelData.id
+            readonly property bool isChain: root.chainActive && modelData.id === root.chainProfileId
+            readonly property bool isConnected: root.connected
+              && (root.runState.profile_id === modelData.id || root.runState.chain_profile_id === modelData.id)
 
             width: parent ? parent.width : 0
             spacing: Style.space(4)
@@ -783,9 +902,9 @@ BarWidget {
               height: rowContent.height + Style.space(12)
               color: rowMouse.containsMouse ? Style.hoverFillFor(root.popupFg, root.accent)
                 : rowWrap.isConnected ? Style.selectedFillFor(root.popupFg, root.accent)
-                : rowWrap.isActive ? Style.normalFillFor(root.popupFg, root.accent)
+                : rowWrap.isActive || rowWrap.isChain ? Style.normalFillFor(root.popupFg, root.accent)
                 : "transparent"
-              borderSpec: (rowWrap.isActive || rowMouse.containsMouse)
+              borderSpec: (rowWrap.isActive || rowWrap.isChain || rowMouse.containsMouse)
                 ? Border.controlSpec("normal", root.popupFg, root.accent)
                 : Border.none()
               radius: Style.cornerRadius
@@ -814,8 +933,8 @@ BarWidget {
                   height: width
                   radius: width / 2
                   anchors.verticalCenter: parent.verticalCenter
-                  color: rowWrap.isConnected ? root.accent : (rowWrap.isActive ? root.dim : "transparent")
-                  border.color: rowWrap.isActive || rowWrap.isConnected ? root.accent : root.dim
+                  color: rowWrap.isConnected ? root.accent : (rowWrap.isActive || rowWrap.isChain ? root.dim : "transparent")
+                  border.color: rowWrap.isActive || rowWrap.isChain || rowWrap.isConnected ? root.accent : root.dim
                   border.width: 1
                 }
 
@@ -834,15 +953,22 @@ BarWidget {
                     color: root.popupFg
                     font.family: Style.font.family
                     font.pixelSize: Style.font.body
-                    font.bold: rowWrap.isActive
+                    font.bold: rowWrap.isActive || rowWrap.isChain
                     width: parent.width
                     elide: Text.ElideRight
                   }
 
                   Text {
                     textFormat: Text.PlainText
-                    text: Model.profileSubtitle(rowWrap.modelData)
-                      + (rowWrap.isConnected ? " \u00B7 " + strings.t("servers.connected") : "")
+                    text: {
+                      var parts = [Model.profileSubtitle(rowWrap.modelData)]
+                      if (root.chainActive) {
+                        if (rowWrap.isChain) parts.push(strings.t("chain.second_tag"))
+                        else if (rowWrap.isActive) parts.push(strings.t("chain.first_tag"))
+                      }
+                      if (rowWrap.isConnected) parts.push(strings.t("servers.connected"))
+                      return parts.join(" \u00B7 ")
+                    }
                     color: rowWrap.isConnected ? root.accent : root.dim
                     font.family: Style.font.family
                     font.pixelSize: Style.font.caption

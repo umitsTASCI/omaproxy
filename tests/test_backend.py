@@ -229,6 +229,7 @@ class SingBoxConfigTests(unittest.TestCase):
         self.assertEqual(cfg["dns"]["final"], "dns-local")
         self.assertNotIn("detour", cfg["dns"]["servers"][0])
         self.assertEqual(cfg["route"]["final"], "proxy")
+        self.assertNotIn("sniff", [rule.get("action") for rule in cfg["route"]["rules"]])
         outbound = cfg["outbounds"][0]
         self.assertEqual(outbound["tag"], "proxy")
         self.assertEqual(outbound["flow"], "xtls-rprx-vision")
@@ -251,6 +252,35 @@ class SingBoxConfigTests(unittest.TestCase):
         actions = [rule.get("action") for rule in cfg["route"]["rules"]]
         self.assertIn("sniff", actions)
         self.assertIn("hijack-dns", actions)
+
+    def test_chain_config(self):
+        first = self.profile(name="First")
+        second = self.profile(
+            name="Second",
+            type="shadowsocks",
+            method="aes-256-gcm",
+            password="pw",
+            uuid="",
+            flow="",
+            tls={"enabled": False},
+            transport={"type": "tcp"},
+        )
+        cfg = backend.build_singbox_config(first, "tun", 2080, second)
+        self.assertEqual([item["tag"] for item in cfg["outbounds"]], ["proxy", "chain", "direct"])
+        outbounds = {item["tag"]: item for item in cfg["outbounds"]}
+        self.assertEqual(outbounds["proxy"]["server"], "example.com")
+        self.assertNotIn("detour", outbounds["proxy"])
+        self.assertEqual(outbounds["chain"]["server"], "example.com")
+        self.assertEqual(outbounds["chain"]["method"], "aes-256-gcm")
+        self.assertEqual(outbounds["chain"]["detour"], "proxy")
+        self.assertEqual(cfg["route"]["final"], "chain")
+        dns_proxy = next(server for server in cfg["dns"]["servers"] if server["tag"] == "dns-proxy")
+        self.assertEqual(dns_proxy["detour"], "chain")
+
+        proxy_cfg = backend.build_singbox_config(first, "proxy", 2080, second)
+        self.assertEqual(proxy_cfg["route"]["final"], "chain")
+        self.assertNotIn("sniff", [rule.get("action") for rule in proxy_cfg["route"]["rules"]])
+        self.assertEqual([item["tag"] for item in proxy_cfg["outbounds"]], ["proxy", "chain", "direct"])
 
     def test_transports(self):
         ws = backend.build_singbox_config(self.profile(
@@ -298,6 +328,25 @@ class StateAndSystemTests(unittest.TestCase):
     def tearDown(self):
         self.cleaned = []
 
+    def profile(self, pid, name):
+        profile = backend.normalize_profile({
+            "type": "vless",
+            "server": "example.com",
+            "server_port": 443,
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "tls": {"enabled": True},
+        })
+        profile["id"] = pid
+        profile["name"] = name
+        return profile
+
+    def save_profiles(self, profiles, settings=None):
+        cfg = backend.default_config()
+        cfg["profiles"] = profiles
+        if settings:
+            cfg["settings"].update(settings)
+        backend.save_config(cfg)
+
     def test_config_roundtrip_and_active_validation(self):
         cfg = backend.default_config()
         profile = backend.normalize_profile({
@@ -316,6 +365,164 @@ class StateAndSystemTests(unittest.TestCase):
         self.assertEqual(loaded["settings"]["active_profile"], "p-one")
         self.assertEqual(loaded["settings"]["port"], 2085)
         self.assertEqual(stat.S_IMODE(os.stat(backend.CONFIG_FILE).st_mode), 0o600)
+
+    def test_config_chain_sanitization(self):
+        p1 = self.profile("p-one", "One")
+        p2 = self.profile("p-two", "Two")
+        cfg = backend.default_config()
+        cfg["profiles"] = [p1, p2]
+        cfg["settings"].update({"active_profile": "p-one", "chain_profile": "p-two"})
+        backend.save_config(cfg)
+        loaded = backend.load_config()
+        self.assertEqual(loaded["settings"]["chain_profile"], "p-two")
+
+        cfg["settings"]["chain_profile"] = "p-one"
+        backend.save_config(cfg)
+        self.assertEqual(backend.load_config()["settings"]["chain_profile"], "")
+
+        cfg["settings"]["chain_profile"] = "p-missing"
+        backend.save_config(cfg)
+        self.assertEqual(backend.load_config()["settings"]["chain_profile"], "")
+
+        cfg["settings"].update({"active_profile": "", "chain_profile": "p-two"})
+        backend.save_config(cfg)
+        self.assertEqual(backend.load_config()["settings"]["chain_profile"], "")
+
+    def test_settings_chain_validation(self):
+        p1 = self.profile("p-one", "One")
+        p2 = self.profile("p-two", "Two")
+        self.save_profiles([p1, p2], {"active_profile": "p-one"})
+
+        res = backend.cmd_settings(json.dumps({"chain_profile": "p-two"}))
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["config"]["settings"]["chain_profile"], "p-two")
+        self.assertEqual(res["runtime"]["chain_profile_id"], "")
+
+        res = backend.cmd_settings(json.dumps({"chain_profile": "p-one"}))
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error"], "invalid_input")
+
+        res = backend.cmd_settings(json.dumps({"chain_profile": "p-missing"}))
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error"], "chain_missing")
+
+        # Selecting the exit as a standalone server clears the chain.
+        res = backend.cmd_settings(json.dumps({"profile_id": "p-two"}))
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["config"]["settings"]["active_profile"], "p-two")
+        self.assertEqual(res["config"]["settings"]["chain_profile"], "")
+
+        # Swapping both hops in one call works.
+        self.save_profiles([p1, p2], {"active_profile": "p-one", "chain_profile": "p-two"})
+        res = backend.cmd_settings(json.dumps({"profile_id": "p-two", "chain_profile": "p-one"}))
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["config"]["settings"]["active_profile"], "p-two")
+        self.assertEqual(res["config"]["settings"]["chain_profile"], "p-one")
+
+        res = backend.cmd_settings(json.dumps({"chain_profile": ""}))
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["config"]["settings"]["chain_profile"], "")
+
+    def test_delete_profile_chain_cleanup(self):
+        p1 = self.profile("p-one", "One")
+        p2 = self.profile("p-two", "Two")
+        self.save_profiles([p1, p2], {"active_profile": "p-one", "chain_profile": "p-two"})
+        res = backend.cmd_delete_profile("p-two")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["config"]["settings"]["active_profile"], "p-one")
+        self.assertEqual(res["config"]["settings"]["chain_profile"], "")
+
+        # Deleting the first hop promotes the exit to a standalone server.
+        self.save_profiles([p1, p2], {"active_profile": "p-one", "chain_profile": "p-two"})
+        res = backend.cmd_delete_profile("p-one")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["config"]["settings"]["active_profile"], "p-two")
+        self.assertEqual(res["config"]["settings"]["chain_profile"], "")
+
+    def test_up_rejects_invalid_chain(self):
+        p1 = self.profile("p-one", "One")
+        p2 = self.profile("p-two", "Two")
+        self.save_profiles([p1, p2], {"active_profile": "p-one"})
+        res = backend.cmd_up(json.dumps({"chain_profile": "p-one"}))
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error"], "invalid_input")
+        res = backend.cmd_up(json.dumps({"chain_profile": "p-missing"}))
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error"], "chain_missing")
+
+    def test_up_starts_chain_and_reuses_same_state(self):
+        p1 = self.profile("p-one", "One")
+        p2 = self.profile("p-two", "Two")
+        self.save_profiles([p1, p2], {"active_profile": "p-one", "mode": "proxy", "port": 2099})
+        calls = []
+
+        class FakeProc:
+            pid = 4242
+
+            def poll(self):
+                return None
+
+        def fake_run(args, timeout=8, env=None):
+            calls.append(list(args))
+            return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+        originals = (
+            backend.engine_info,
+            backend.run_cmd,
+            backend.subprocess.Popen,
+            backend.apply_system_proxy,
+            backend.cleanup_system_proxy,
+            backend.stop_process,
+            backend.pid_matches,
+        )
+        backend.engine_info = lambda: {"installed": True, "path": "/usr/bin/sing-box", "version": "", "tun_capable": False}
+        backend.run_cmd = fake_run
+        backend.subprocess.Popen = lambda *args, **kwargs: FakeProc()
+        backend.apply_system_proxy = lambda port: True
+        backend.cleanup_system_proxy = lambda: None
+        backend.stop_process = lambda state=None: None
+        backend.pid_matches = lambda pid: pid == 4242
+        try:
+            res = backend.cmd_up(json.dumps({"chain_profile": "p-two"}))
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(res["runtime"]["running"])
+            self.assertEqual(res["runtime"]["profile_id"], "p-one")
+            self.assertEqual(res["runtime"]["chain_profile_id"], "p-two")
+
+            sb = json.loads(backend.SB_CONFIG.read_text(encoding="utf-8"))
+            self.assertEqual([item["tag"] for item in sb["outbounds"]], ["proxy", "chain", "direct"])
+            self.assertEqual(sb["outbounds"][1]["detour"], "proxy")
+            self.assertEqual(sb["route"]["final"], "chain")
+            checks = [call for call in calls if "check" in call]
+            self.assertEqual(len(checks), 1)
+
+            res2 = backend.cmd_up(json.dumps({"chain_profile": "p-two"}))
+            self.assertTrue(res2["ok"], res2)
+            self.assertEqual(res2["runtime"]["chain_profile_id"], "p-two")
+            self.assertEqual(res2["runtime"]["pid"], 4242)
+            self.assertEqual(len([call for call in calls if "check" in call]), 1)
+            state_after_same = json.loads(backend.STATE_FILE.read_text(encoding="utf-8"))
+            self.assertTrue(state_after_same["running"])
+            self.assertEqual(state_after_same["chain_profile_id"], "p-two")
+
+            # Clearing the chain must restart the engine without the second hop.
+            res3 = backend.cmd_up(json.dumps({"chain_profile": ""}))
+            self.assertTrue(res3["ok"], res3)
+            self.assertEqual(res3["runtime"]["chain_profile_id"], "")
+            self.assertEqual(len([call for call in calls if "check" in call]), 2)
+            sb2 = json.loads(backend.SB_CONFIG.read_text(encoding="utf-8"))
+            self.assertEqual([item["tag"] for item in sb2["outbounds"]], ["proxy", "direct"])
+            self.assertEqual(sb2["route"]["final"], "proxy")
+        finally:
+            (
+                backend.engine_info,
+                backend.run_cmd,
+                backend.subprocess.Popen,
+                backend.apply_system_proxy,
+                backend.cleanup_system_proxy,
+                backend.stop_process,
+                backend.pid_matches,
+            ) = originals
 
     def test_reconcile_boot_change_and_dead_pid(self):
         cleanup_calls = []

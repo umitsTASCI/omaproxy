@@ -111,6 +111,7 @@ def default_config():
             "mode": "tun",
             "port": 2080,
             "active_profile": "",
+            "chain_profile": "",
             "auto_connect": False,
         },
     }
@@ -121,6 +122,7 @@ def default_state():
         "running": False,
         "mode": "",
         "profile_id": "",
+        "chain_profile_id": "",
         "port": 0,
         "pid": 0,
         "started_at": 0,
@@ -487,9 +489,17 @@ def load_config():
         active = settings.get("active_profile")
         if isinstance(active, str) and (active == "" or ID_RE.match(active)):
             cfg["settings"]["active_profile"] = active
+        chain = settings.get("chain_profile")
+        if isinstance(chain, str) and (chain == "" or ID_RE.match(chain)):
+            cfg["settings"]["chain_profile"] = chain
         auto = settings.get("auto_connect")
         if isinstance(auto, bool):
             cfg["settings"]["auto_connect"] = auto
+    profile_ids = {profile["id"] for profile in cfg["profiles"]}
+    active = cfg["settings"]["active_profile"]
+    chain = cfg["settings"]["chain_profile"]
+    if chain and (not active or chain == active or chain not in profile_ids):
+        cfg["settings"]["chain_profile"] = ""
     return cfg
 
 
@@ -790,14 +800,16 @@ def parse_link(uri):
 # sing-box config generation
 # --------------------------------------------------------------------------
 
-def build_outbound(profile):
+def build_outbound(profile, tag="proxy", detour=""):
     ptype = profile["type"]
     outbound = {
         "type": ptype,
-        "tag": "proxy",
+        "tag": tag,
         "server": profile["server"],
         "server_port": profile["server_port"],
     }
+    if detour:
+        outbound["detour"] = detour
     if ptype == "vless":
         outbound["uuid"] = profile["uuid"]
         if profile["flow"]:
@@ -851,13 +863,23 @@ def build_outbound(profile):
     return outbound
 
 
-def build_singbox_config(profile, mode, port):
+def build_singbox_config(profile, mode, port, chain_profile=None):
+    # With a chain, traffic enters the first hop ("proxy") and exits through the
+    # second hop ("chain"), whose dialer is detoured through the first. DNS in
+    # TUN mode and the route's final outbound both use the exit of the chain.
+    final_tag = "chain" if chain_profile is not None else "proxy"
     dns_servers = [{"tag": "dns-local", "type": "udp", "server": "1.1.1.1"}]
-    rules = [{"action": "sniff"}]
+    rules = []
     inbounds = []
 
     if mode == "tun":
-        dns_servers.append({"tag": "dns-proxy", "type": "https", "server": "1.1.1.1", "detour": "proxy"})
+        dns_servers.append({
+            "tag": "dns-proxy",
+            "type": "https",
+            "server": "1.1.1.1",
+            "detour": final_tag,
+        })
+        rules.append({"action": "sniff"})
         rules.append({"protocol": "dns", "action": "hijack-dns"})
         inbounds.append({
             "type": "tun",
@@ -871,6 +893,8 @@ def build_singbox_config(profile, mode, port):
             "route_exclude_address": list(TUN_EXCLUDE),
         })
 
+    # Proxy mode gets domains directly from HTTP/SOCKS clients, so it needs no
+    # protocol sniffing; skipping it saves work and latency per connection.
     rules.append({"ip_is_private": True, "outbound": "direct"})
     inbounds.append({
         "type": "mixed",
@@ -878,6 +902,11 @@ def build_singbox_config(profile, mode, port):
         "listen": "127.0.0.1",
         "listen_port": port,
     })
+
+    outbounds = [build_outbound(profile, "proxy")]
+    if chain_profile is not None:
+        outbounds.append(build_outbound(chain_profile, "chain", detour="proxy"))
+    outbounds.append({"type": "direct", "tag": "direct"})
 
     return {
         "log": {"level": "warn", "timestamp": True},
@@ -887,10 +916,10 @@ def build_singbox_config(profile, mode, port):
             "strategy": "prefer_ipv4",
         },
         "inbounds": inbounds,
-        "outbounds": [build_outbound(profile), {"type": "direct", "tag": "direct"}],
+        "outbounds": outbounds,
         "route": {
             "rules": rules,
-            "final": "proxy",
+            "final": final_tag,
             "auto_detect_interface": True,
             "default_domain_resolver": "dns-local",
         },
@@ -1131,6 +1160,7 @@ def build_status(extra=None):
             "running": state["running"],
             "mode": state["mode"],
             "profile_id": state["profile_id"],
+            "chain_profile_id": state["chain_profile_id"],
             "port": state["port"],
             "pid": state["pid"],
             "started_at": state["started_at"],
@@ -1181,6 +1211,11 @@ def cmd_up(overrides_arg):
             settings["mode"] = value
         if "port" in overrides:
             settings["port"] = parse_local_port(overrides["port"])
+        if "chain_profile" in overrides:
+            value = overrides["chain_profile"]
+            if not isinstance(value, str) or (value and not ID_RE.match(value)):
+                raise ValueError("invalid chain profile id")
+            settings["chain_profile"] = value
         if "auto_connect" in overrides:
             value = overrides["auto_connect"]
             if not isinstance(value, bool):
@@ -1193,12 +1228,22 @@ def cmd_up(overrides_arg):
     if profile is None:
         return err("profile_missing", "select a server profile first")
 
+    chain = None
+    chain_id = settings["chain_profile"]
+    if chain_id:
+        if chain_id == profile["id"]:
+            return err("invalid_input", "chain server must differ from the active server")
+        chain = next((item for item in cfg["profiles"] if item["id"] == chain_id), None)
+        if chain is None:
+            return err("chain_missing", "the chained server profile does not exist")
+
     save_config(cfg)
 
     state = reconcile_state()
     same = (
         state["running"]
         and state["profile_id"] == profile["id"]
+        and state["chain_profile_id"] == (chain["id"] if chain else "")
         and state["mode"] == settings["mode"]
         and state["port"] == settings["port"]
     )
@@ -1227,7 +1272,7 @@ def cmd_up(overrides_arg):
     if settings["mode"] == "tun" and not engine["tun_capable"]:
         return fail("tun_cap_missing", f"CAP_NET_ADMIN is not set on {engine['path']}")
 
-    sb_cfg = build_singbox_config(profile, settings["mode"], settings["port"])
+    sb_cfg = build_singbox_config(profile, settings["mode"], settings["port"], chain)
     try:
         atomic_write(SB_CONFIG, json.dumps(sb_cfg, ensure_ascii=False, indent=2) + "\n", 0o600)
     except OSError as exc:
@@ -1277,6 +1322,7 @@ def cmd_up(overrides_arg):
         "running": True,
         "mode": settings["mode"],
         "profile_id": profile["id"],
+        "chain_profile_id": chain["id"] if chain else "",
         "port": settings["port"],
         "pid": proc.pid,
         "started_at": time.time(),
@@ -1302,7 +1348,11 @@ def cmd_resume():
     if not cfg["settings"]["auto_connect"] or not cfg["settings"]["active_profile"]:
         return build_status()
     state = reconcile_state()
-    if state["running"] and state["profile_id"] == cfg["settings"]["active_profile"]:
+    if (
+        state["running"]
+        and state["profile_id"] == cfg["settings"]["active_profile"]
+        and state["chain_profile_id"] == cfg["settings"]["chain_profile"]
+    ):
         return build_status()
     return cmd_up("")
 
@@ -1347,7 +1397,7 @@ def cmd_delete_profile(profile_id):
     if target is None:
         return err("not_found", "profile not found")
     state = read_state()
-    if state["running"] and state["profile_id"] == profile_id:
+    if state["running"] and profile_id in (state["profile_id"], state["chain_profile_id"]):
         stop_process(state)
         if state.get("system_proxy_applied"):
             cleanup_system_proxy()
@@ -1356,6 +1406,13 @@ def cmd_delete_profile(profile_id):
     cfg["profiles"] = [item for item in cfg["profiles"] if item["id"] != profile_id]
     if cfg["settings"]["active_profile"] == profile_id:
         cfg["settings"]["active_profile"] = ""
+    if cfg["settings"]["chain_profile"] == profile_id:
+        cfg["settings"]["chain_profile"] = ""
+    # Deleting the first hop promotes the chain exit to a standalone server,
+    # so the remaining profile stays usable without a dangling chain link.
+    if not cfg["settings"]["active_profile"] and cfg["settings"]["chain_profile"]:
+        cfg["settings"]["active_profile"] = cfg["settings"]["chain_profile"]
+        cfg["settings"]["chain_profile"] = ""
     save_config(cfg)
     return build_status()
 
@@ -1374,6 +1431,7 @@ def cmd_settings(raw):
     except ValueError as exc:
         return err("invalid_input", str(exc))
     cfg = load_config()
+    explicit_chain = "chain_profile" in data
     try:
         if "mode" in data:
             if data["mode"] not in ("tun", "proxy"):
@@ -1392,8 +1450,25 @@ def cmd_settings(raw):
             if value and not any(item["id"] == value for item in cfg["profiles"]):
                 return err("not_found", "profile not found")
             cfg["settings"]["active_profile"] = value
+        if explicit_chain:
+            value = data["chain_profile"]
+            if not isinstance(value, str) or (value and not ID_RE.match(value)):
+                raise ValueError("invalid chain profile id")
+            cfg["settings"]["chain_profile"] = value
     except ValueError as exc:
         return err("invalid_input", str(exc))
+    active_now = cfg["settings"]["active_profile"]
+    chain_now = cfg["settings"]["chain_profile"]
+    if not active_now:
+        cfg["settings"]["chain_profile"] = ""
+    elif chain_now and chain_now == active_now:
+        if explicit_chain:
+            return err("invalid_input", "chain server must differ from the active server")
+        cfg["settings"]["chain_profile"] = ""
+    elif chain_now and not any(item["id"] == chain_now for item in cfg["profiles"]):
+        if explicit_chain:
+            return err("chain_missing", "the chained server profile does not exist")
+        cfg["settings"]["chain_profile"] = ""
     save_config(cfg)
     clear_error_if_idle()
     return build_status()

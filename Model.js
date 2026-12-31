@@ -33,6 +33,7 @@ var ERROR_KEYS = {
   invalid_profile: "error.invalid_profile",
   invalid_input: "error.invalid_input",
   profile_missing: "error.profile_missing",
+  chain_missing: "error.chain_missing",
   engine_missing: "error.engine_missing",
   tun_cap_missing: "error.tun_cap_missing",
   singbox_check_failed: "error.singbox_check_failed",
@@ -98,7 +99,7 @@ function errorKey(code) {
 }
 
 function defaultSettings() {
-  return { mode: "tun", port: 2080, active_profile: "", auto_connect: false }
+  return { mode: "tun", port: 2080, active_profile: "", chain_profile: "", auto_connect: false }
 }
 
 function defaultRuntime() {
@@ -106,6 +107,7 @@ function defaultRuntime() {
     running: false,
     mode: "",
     profile_id: "",
+    chain_profile_id: "",
     port: 0,
     pid: 0,
     started_at: 0,
@@ -205,6 +207,8 @@ function normalizeConfig(raw) {
   if (isFinite(port) && port >= 1024 && port <= 65535) out.settings.port = Math.round(port)
   var active = str(s.active_profile, 64)
   if (ID_RE.test(active) && ids[active]) out.settings.active_profile = active
+  var chain = str(s.chain_profile, 64)
+  if (ID_RE.test(chain) && ids[chain] && chain !== out.settings.active_profile) out.settings.chain_profile = chain
   out.settings.auto_connect = s.auto_connect === true
   return out
 }
@@ -216,6 +220,8 @@ function normalizeRuntime(raw) {
   out.mode = raw.mode === "tun" || raw.mode === "proxy" ? raw.mode : ""
   var pid = cleanId(raw.profile_id)
   out.profile_id = ID_RE.test(pid) ? pid : ""
+  var chainPid = cleanId(raw.chain_profile_id)
+  out.chain_profile_id = ID_RE.test(chainPid) ? chainPid : ""
   var port = Number(raw.port)
   if (isFinite(port) && port >= 0 && port <= 65535) out.port = Math.round(port)
   var pidNum = Number(raw.pid)
