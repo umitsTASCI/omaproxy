@@ -966,5 +966,310 @@ class StateAndSystemTests(unittest.TestCase):
             backend.which = original_which
 
 
+class FeatureTests(unittest.TestCase):
+    def setUp(self):
+        for path in (backend.CONFIG_FILE, backend.STATE_FILE, backend.SB_CONFIG, backend.LOG_FILE):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        try:
+            backend.ENV_FILE.unlink()
+        except OSError:
+            pass
+
+    def profile(self, pid, name):
+        profile = backend.normalize_profile({
+            "type": "vless",
+            "server": "example.com",
+            "server_port": 443,
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "tls": {"enabled": True},
+        })
+        profile["id"] = pid
+        profile["name"] = name
+        return profile
+
+    def save_profiles(self, profiles, settings=None):
+        cfg = backend.default_config()
+        cfg["profiles"] = profiles
+        if settings:
+            cfg["settings"].update(settings)
+        backend.save_config(cfg)
+
+    def test_favorite_toggle_persists_and_survives_edit(self):
+        first = self.profile("p-one", "One")
+        second = self.profile("p-two", "Two")
+        second["server_port"] = 8443
+        self.save_profiles([first, second])
+
+        res = backend.cmd_favorite_profile("p-one")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["saved_id"], "p-one")
+        self.assertEqual(res["favorite"], True)
+        loaded = backend.load_config()
+        self.assertEqual(loaded["profiles"][0]["favorite"], True)
+        self.assertEqual(loaded["profiles"][1]["favorite"], False)
+        key_before = backend.profile_connection_key(loaded["profiles"][0])
+
+        # The editor form does not send favorite; editing must not clear it.
+        edited = dict(first)
+        edited.pop("favorite", None)
+        edited["name"] = "Renamed"
+        res = backend.cmd_save_profile(json.dumps(edited))
+        self.assertTrue(res["ok"], res)
+        loaded = backend.load_config()
+        self.assertEqual(loaded["profiles"][0]["name"], "Renamed")
+        self.assertEqual(loaded["profiles"][0]["favorite"], True)
+        self.assertEqual(backend.profile_connection_key(loaded["profiles"][0]), key_before)
+
+        # An explicit favorite=false from a future form clears it.
+        edited["favorite"] = False
+        res = backend.cmd_save_profile(json.dumps(edited))
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(backend.load_config()["profiles"][0]["favorite"], False)
+
+        res = backend.cmd_favorite_profile("p-missing")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error"], "not_found")
+
+    def test_socks_link_selects_default_port_and_roundtrips(self):
+        profile = backend.normalize_profile(backend.parse_link("socks5://user:p%40ss@127.0.0.1#Local"))
+        self.assertEqual(profile["type"], "socks")
+        self.assertEqual(profile["server_port"], 1080)
+        self.assertEqual(profile["username"], "user")
+        self.assertEqual(profile["password"], "p@ss")
+        self.assertFalse(profile["tls"]["enabled"])
+        outbound = backend.build_outbound(profile)
+        self.assertEqual(outbound["type"], "socks")
+        self.assertEqual(outbound["version"], "5")
+        self.assertEqual(outbound["username"], "user")
+        self.assertEqual(outbound["password"], "p@ss")
+
+        profile["id"] = "p-socks"
+        self.save_profiles([profile])
+        res = backend.cmd_export_link("p-socks")
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res["link"].startswith("socks5://user:p%40ss@127.0.0.1:1080#"))
+        again = backend.normalize_profile(backend.parse_link(res["link"]))
+        self.assertEqual(backend.profile_connection_key(profile), backend.profile_connection_key(again))
+
+        with self.assertRaises(ValueError):
+            backend.normalize_profile({
+                "type": "socks", "server": "127.0.0.1", "server_port": 1080,
+                "password": "secret",
+            })
+
+    def test_export_link_roundtrips_supported_protocols(self):
+        data = [
+            {
+                "id": "p-vless", "name": "VLESS", "type": "vless", "server": "example.com",
+                "server_port": 443, "uuid": "11111111-2222-3333-4444-555555555555",
+                "flow": "xtls-rprx-vision",
+                "tls": {"enabled": True, "server_name": "example.com", "alpn": ["h2", "http/1.1"],
+                        "fingerprint": "chrome", "reality": {"enabled": True, "public_key": "PUBKEY", "short_id": "abcd"}},
+                "transport": {"type": "tcp"},
+            },
+            {
+                "id": "p-trojan", "name": "Trojan", "type": "trojan", "server": "example.com",
+                "server_port": 443, "password": "p@ss word",
+                "tls": {"enabled": True, "server_name": "example.com"},
+                "transport": {"type": "ws", "path": "/ws", "host": "cdn.example.com"},
+            },
+            {
+                "id": "p-ss", "name": "SS", "type": "shadowsocks", "server": "example.com",
+                "server_port": 8388, "method": "aes-256-gcm", "password": "secret",
+                "transport": {"type": "tcp"},
+            },
+            {
+                "id": "p-hy2", "name": "HY2", "type": "hysteria2", "server": "example.com",
+                "server_port": 443, "password": "secret", "tls": {"enabled": True, "server_name": "example.com"},
+                "transport": {"type": "tcp"},
+            },
+            {
+                "id": "p-vmess", "name": "VMess", "type": "vmess", "server": "example.com",
+                "server_port": 443, "uuid": "11111111-2222-3333-4444-555555555555",
+                "security": "auto", "alter_id": 0,
+                "tls": {"enabled": True, "server_name": "example.com"},
+                "transport": {"type": "grpc", "service_name": "svc"},
+            },
+        ]
+        profiles = [backend.normalize_profile(item) for item in data]
+        self.save_profiles(profiles)
+        for original in profiles:
+            res = backend.cmd_export_link(original["id"])
+            self.assertTrue(res["ok"], (original["type"], res))
+            parsed = backend.normalize_profile(backend.parse_link(res["link"]))
+            self.assertEqual(
+                backend.profile_connection_key(original),
+                backend.profile_connection_key(parsed),
+                original["type"],
+            )
+        missing = backend.cmd_export_link("p-missing")
+        self.assertEqual(missing["error"], "not_found")
+
+    def test_decode_subscription_links_plain_and_base64(self):
+        plain = "\n".join([
+            "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls#A",
+            "socks5://127.0.0.1:1080#B",
+            "not a link",
+            "",
+        ])
+        self.assertEqual(len(backend.decode_subscription_links(plain.encode())), 2)
+        encoded = b64(plain)
+        self.assertEqual(len(backend.decode_subscription_links(encoded.encode())), 2)
+        self.assertEqual(backend.decode_subscription_links(b""), [])
+        self.assertEqual(backend.decode_subscription_links(b64("nothing here").encode()), [])
+
+    def test_import_subscription_adds_and_dedupes(self):
+        link_a = "vless://11111111-2222-3333-4444-555555555555@a.example:443?security=tls#A"
+        link_b = "vless://11111111-2222-3333-4444-555555555555@b.example:443?security=tls#B"
+        link_c = "socks5://127.0.0.1:1080#C"
+        payload = {"data": b64("\n".join([link_a, link_b])).encode()}
+
+        class FakeResponse:
+            def __init__(self, data):
+                self.data = data
+
+            def read(self, limit=-1):
+                return self.data if limit < 0 else self.data[:limit]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        original = backend.urllib.request.urlopen
+        calls = []
+
+        def fake_urlopen(request, timeout=0):
+            calls.append((request.full_url, timeout))
+            return FakeResponse(payload["data"])
+
+        try:
+            backend.urllib.request.urlopen = fake_urlopen
+            res = backend.cmd_import_sub("https://example.com/sub")
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["added_count"], 2)
+            self.assertEqual(res["skipped_count"], 0)
+            self.assertEqual(calls[0][0], "https://example.com/sub")
+            self.assertEqual(len(backend.load_config()["profiles"]), 2)
+
+            payload["data"] = b64("\n".join([link_a, link_b])).encode()
+            res = backend.cmd_import_sub("https://example.com/sub")
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["added_count"], 0)
+            self.assertEqual(res["skipped_count"], 2)
+
+            payload["data"] = b64("\n".join([link_a, link_c])).encode()
+            res = backend.cmd_import_sub("https://example.com/sub")
+            self.assertEqual(res["added_count"], 1)
+            self.assertEqual(res["skipped_count"], 1)
+            cfg = backend.load_config()
+            self.assertEqual(len(cfg["profiles"]), 3)
+            self.assertTrue(any(p["type"] == "socks" for p in cfg["profiles"]))
+        finally:
+            backend.urllib.request.urlopen = original
+
+    def test_import_subscription_errors(self):
+        self.assertEqual(backend.cmd_import_sub("")["error"], "invalid_input")
+        self.assertEqual(backend.cmd_import_sub("ftp://example.com/sub")["error"], "invalid_input")
+        self.assertEqual(backend.cmd_import_sub("https://example.com/" + "a" * 4000)["error"], "invalid_input")
+
+        original = backend.urllib.request.urlopen
+
+        def fail_urlopen(request, timeout=0):
+            raise backend.urllib.error.URLError("offline")
+
+        class GoodResponse:
+            def read(self, limit=-1):
+                return b"just some text without links"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        try:
+            backend.urllib.request.urlopen = fail_urlopen
+            res = backend.cmd_import_sub("https://example.com/sub")
+            self.assertEqual(res["error"], "sub_failed")
+            backend.urllib.request.urlopen = lambda request, timeout=0: GoodResponse()
+            res = backend.cmd_import_sub("https://example.com/sub")
+            self.assertEqual(res["error"], "no_links")
+        finally:
+            backend.urllib.request.urlopen = original
+
+    def test_exit_info_falls_back_and_rejects_bad_payloads(self):
+        original = backend.http_get_via_proxy
+        calls = []
+        good = json.dumps({
+            "success": True, "ip": "203.0.113.9", "country": "Turkey",
+            "city": "Istanbul", "connection": {"isp": "Example ISP"},
+        }).encode()
+
+        def fake(port, url, timeout=8.0):
+            calls.append(url)
+            if len(calls) == 1:
+                return 200, b"{\"status\":\"fail\"}"
+            if len(calls) == 2:
+                return 200, good
+            return None
+
+        try:
+            backend.http_get_via_proxy = fake
+            info, detail = backend.fetch_exit_info(2080, timeout=4.0)
+            self.assertIsNotNone(info, detail)
+            self.assertEqual(info["ip"], "203.0.113.9")
+            self.assertEqual(info["country"], "Turkey")
+            self.assertEqual(info["city"], "Istanbul")
+            self.assertEqual(info["isp"], "Example ISP")
+            self.assertGreaterEqual(info["latency_ms"], 0)
+            self.assertEqual(len(calls), 2)
+
+            calls.clear()
+            backend.http_get_via_proxy = lambda port, url, timeout=8.0: (200, b"{\"ip\":\"not-an-ip\"}")
+            info, detail = backend.fetch_exit_info(2080, timeout=4.0)
+            self.assertIsNone(info)
+            self.assertEqual(detail, "unexpected response")
+
+            backend.http_get_via_proxy = lambda port, url, timeout=8.0: None
+            self.assertIsNone(backend.cmd_exit_ip().get("ip"))
+            self.assertEqual(backend.cmd_exit_ip()["error"], "not_connected")
+        finally:
+            backend.http_get_via_proxy = original
+
+    def test_settings_rotate_and_failover_validation(self):
+        self.save_profiles([self.profile("p-one", "One")], {"active_profile": "p-one"})
+        res = backend.cmd_settings(json.dumps({"rotate_minutes": 15, "auto_failover": True}))
+        self.assertTrue(res["ok"], res)
+        settings = backend.load_config()["settings"]
+        self.assertEqual(settings["rotate_minutes"], 15)
+        self.assertEqual(settings["auto_failover"], True)
+        self.assertEqual(backend.default_config()["settings"]["rotate_minutes"], 0)
+        self.assertEqual(backend.default_config()["settings"]["auto_failover"], False)
+
+        for bad in (-1, 1441, "5", True, 1.5, None):
+            res = backend.cmd_settings(json.dumps({"rotate_minutes": bad}))
+            self.assertFalse(res["ok"], (bad, res))
+            self.assertEqual(res["error"], "invalid_input")
+        self.assertEqual(backend.load_config()["settings"]["rotate_minutes"], 15)
+
+        res = backend.cmd_settings(json.dumps({"auto_failover": "yes"}))
+        self.assertEqual(res["error"], "invalid_input")
+        self.assertEqual(backend.load_config()["settings"]["auto_failover"], True)
+
+        # Corrupt values on disk fall back to safe defaults.
+        raw = json.loads(backend.CONFIG_FILE.read_text(encoding="utf-8"))
+        raw["settings"]["rotate_minutes"] = 99999
+        raw["settings"]["auto_failover"] = "yes"
+        backend.CONFIG_FILE.write_text(json.dumps(raw), encoding="utf-8")
+        settings = backend.load_config()["settings"]
+        self.assertEqual(settings["rotate_minutes"], 0)
+        self.assertEqual(settings["auto_failover"], False)
+
+
 if __name__ == "__main__":
     unittest.main()

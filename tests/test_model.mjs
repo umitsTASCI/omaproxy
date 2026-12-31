@@ -194,4 +194,94 @@ function profile(overrides = {}) {
   assert.deepEqual(profile().tls.alpn, ["h2"])
 }
 
+// ---- new profile fields, favorites, search and SOCKS5 capability helpers
+{
+  assert.equal(M.protocolLabel("socks"), "SOCKS5")
+  assert.equal(M.supportsTls("socks"), false)
+  assert.equal(M.supportsPassword("socks"), true)
+  assert.equal(M.supportsUsername("socks"), true)
+  assert.equal(M.supportsUsername("vless"), false)
+  assert.equal(M.defaultSettings().rotate_minutes, 0)
+  assert.equal(M.defaultSettings().auto_failover, false)
+  const parsed = M.parsePayload(JSON.stringify({
+    ok: true,
+    added_count: 3,
+    skipped_count: 2,
+    link: "vless://abc@example.com:443#A",
+    config: {
+      profiles: [
+        profile({ id: "p-one", name: "Alpha", type: "socks", username: "user", favorite: true }),
+        profile({ id: "p-two", name: "Beta", favorite: "yes" })
+      ],
+      settings: { mode: "proxy", port: 2080, active_profile: "p-one", rotate_minutes: 30, auto_failover: true }
+    },
+    runtime: {}, engine: {}
+  }))
+  assert.equal(parsed.ok, true)
+  assert.equal(parsed.added_count, 3)
+  assert.equal(parsed.skipped_count, 2)
+  assert.equal(parsed.link, "vless://abc@example.com:443#A")
+  assert.equal(parsed.config.profiles[0].favorite, true)
+  assert.equal(parsed.config.profiles[0].username, "user")
+  assert.equal(parsed.config.profiles[1].favorite, false)
+  assert.equal(parsed.config.settings.rotate_minutes, 30)
+  assert.equal(parsed.config.settings.auto_failover, true)
+  const badSettings = M.parsePayload(JSON.stringify({
+    ok: true,
+    config: { profiles: [], settings: { rotate_minutes: 99999, auto_failover: "yes" } },
+    runtime: {}, engine: {}
+  }))
+  assert.equal(badSettings.config.settings.rotate_minutes, 0)
+  assert.equal(badSettings.config.settings.auto_failover, false)
+}
+
+// ---- exit info, health and uptime helpers
+{
+  const info = M.parseExitInfo(JSON.stringify({
+    ok: true, ip: "203.0.113.9", country: "Turkey", city: "Istanbul", isp: "Example ISP", latency_ms: 142.4
+  }))
+  assert.equal(info.ip, "203.0.113.9")
+  assert.equal(info.country, "Turkey")
+  assert.equal(info.city, "Istanbul")
+  assert.equal(info.isp, "Example ISP")
+  assert.equal(info.latency_ms, 142)
+  assert.equal(M.parseExitInfo(JSON.stringify({ ok: false, error: "not_connected" })), null)
+  assert.equal(M.parseExitInfo("not json"), null)
+  assert.equal(M.parseExitInfo(JSON.stringify({ ok: true, ip: "" })), null)
+  const health = M.parseHealth(JSON.stringify({ ok: true, healthy: false, detail: "no_internet", latency_ms: 10 }))
+  assert.equal(health.healthy, false)
+  assert.equal(health.detail, "no_internet")
+  assert.equal(M.parseHealth("x".repeat(70000)), null)
+  assert.equal(M.formatUptime(0, Date.now()), "00:00:00")
+  assert.equal(M.formatUptime(1000, 1000 * 1000), "00:00:00")
+  assert.equal(M.formatUptime(1000, 1000 * 1000 + 3661000), "01:01:01")
+  assert.equal(M.formatUptime(1000, 500), "00:00:00")
+}
+
+// ---- favorites sort first and search filters by name/server/protocol
+{
+  const list = [
+    profile({ id: "p-one", name: "Istanbul", server: "tr.example.com", favorite: false }),
+    profile({ id: "p-two", name: "Berlin", server: "de.example.com", favorite: true }),
+    profile({ id: "p-three", name: "Local SOCKS", server: "127.0.0.1", type: "socks", favorite: true })
+  ]
+  const sorted = M.filterProfiles(list, "")
+  assert.equal(Array.from(sorted, p => p.id).join(","), "p-two,p-three,p-one")
+  assert.equal(Array.from(M.filterProfiles(list, "SOCKS"), p => p.id).join(","), "p-three")
+  assert.equal(Array.from(M.filterProfiles(list, "de.example"), p => p.id).join(","), "p-two")
+  assert.equal(M.filterProfiles(list, "nothing-matches").length, 0)
+  assert.equal(M.filterProfiles(null, "").length, 0)
+}
+
+// ---- added export and subscription error strings exist in both catalogs
+{
+  const en = JSON.parse(fs.readFileSync(path.join(root, "i18n/en.json"), "utf8"))
+  for (const key of ["error.sub_failed", "error.no_links", "error.export_failed", "stats.exit_ip", "settings.rotate", "servers.favorite", "servers.copy_link", "sub.add", "notice.link_copied", "notice.sub_added", "form.username"]) {
+    assert.ok(en[key], `missing string ${key}`)
+  }
+  assert.equal(M.errorKey("sub_failed"), "error.sub_failed")
+  assert.equal(M.errorKey("no_links"), "error.no_links")
+  assert.equal(M.errorKey("export_failed"), "error.export_failed")
+}
+
 console.log("Model.js tests passed")

@@ -3,7 +3,7 @@
 // Pure helpers shared by the bar widget, the profile editor and the tests.
 // Nothing here touches QML items, processes or the filesystem.
 
-var PROTOCOLS = ["vless", "vmess", "trojan", "shadowsocks", "hysteria2"]
+var PROTOCOLS = ["vless", "vmess", "trojan", "shadowsocks", "hysteria2", "socks"]
 var TRANSPORTS = ["tcp", "ws", "grpc", "http", "httpupgrade"]
 var FLOWS = ["", "xtls-rprx-vision", "xtls-rprx-vision-udp443"]
 var VMESS_SECURITY = ["auto", "aes-128-gcm", "chacha20-poly1305", "none", "zero"]
@@ -32,6 +32,9 @@ var ERROR_KEYS = {
   invalid_link: "error.invalid_link",
   no_internet: "error.no_internet",
   tls_failed: "error.tls_failed",
+  sub_failed: "error.sub_failed",
+  no_links: "error.no_links",
+  export_failed: "error.export_failed",
   clipboard_empty: "error.clipboard_empty",
   invalid_profile: "error.invalid_profile",
   invalid_input: "error.invalid_input",
@@ -71,6 +74,7 @@ function protocolLabel(type) {
     case "trojan": return "Trojan"
     case "shadowsocks": return "Shadowsocks"
     case "hysteria2": return "Hysteria2"
+    case "socks": return "SOCKS5"
     default: return String(type || "").slice(0, 24)
   }
 }
@@ -102,7 +106,15 @@ function errorKey(code) {
 }
 
 function defaultSettings() {
-  return { mode: "tun", port: 2080, active_profile: "", chain_profile: "", auto_connect: false }
+  return {
+    mode: "tun",
+    port: 2080,
+    active_profile: "",
+    chain_profile: "",
+    auto_connect: false,
+    rotate_minutes: 0,
+    auto_failover: false
+  }
 }
 
 function defaultRuntime() {
@@ -165,6 +177,7 @@ function normalizeProfile(raw) {
     server: server,
     server_port: Math.round(port),
     uuid: str(raw.uuid, 128),
+    username: str(raw.username, 128),
     password: str(raw.password, 512),
     method: method,
     security: security,
@@ -187,7 +200,8 @@ function normalizeProfile(raw) {
       path: str(trIn.path, 512),
       host: str(trIn.host, 253),
       service_name: str(trIn.service_name, 128)
-    }
+    },
+    favorite: raw.favorite === true
   }
 }
 
@@ -213,6 +227,11 @@ function normalizeConfig(raw) {
   var chain = str(s.chain_profile, 64)
   if (ID_RE.test(chain) && ids[chain] && chain !== out.settings.active_profile) out.settings.chain_profile = chain
   out.settings.auto_connect = s.auto_connect === true
+  var rotate = Number(s.rotate_minutes)
+  if (isFinite(rotate) && rotate >= 0 && rotate <= 1440 && Math.floor(rotate) === rotate) {
+    out.settings.rotate_minutes = rotate
+  }
+  out.settings.auto_failover = s.auto_failover === true
   return out
 }
 
@@ -280,11 +299,101 @@ function parsePayload(text) {
   if (ID_RE.test(added)) out.added_id = added
   var saved = cleanId(raw.saved_id)
   if (ID_RE.test(saved)) out.saved_id = saved
+  var addedCount = Number(raw.added_count)
+  if (isFinite(addedCount) && addedCount >= 0 && addedCount <= 1000) out.added_count = Math.floor(addedCount)
+  var skippedCount = Number(raw.skipped_count)
+  if (isFinite(skippedCount) && skippedCount >= 0 && skippedCount <= 1000) out.skipped_count = Math.floor(skippedCount)
+  if (typeof raw.link === "string" && raw.link.length > 0 && raw.link.length <= 8192) out.link = raw.link
   return out
 }
 
+// Parses a JSON answer from a one-off command such as exit-ip or check.
+// Returns null instead of throwing so callers can ignore transient failures.
+function safeJson(text) {
+  if (typeof text !== "string" || text.length === 0 || text.length > 65536) return null
+  var raw
+  try {
+    raw = JSON.parse(text)
+  } catch (e) {
+    return null
+  }
+  return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : null
+}
+
+function parseExitInfo(text) {
+  var raw = safeJson(text)
+  if (!raw || raw.ok !== true) return null
+  var ip = str(raw.ip, 64)
+  if (ip === "") return null
+  var latency = Number(raw.latency_ms)
+  return {
+    ip: ip,
+    country: str(raw.country, 80),
+    city: str(raw.city, 80),
+    isp: str(raw.isp, 120),
+    latency_ms: isFinite(latency) && latency >= 0 && latency <= 600000 ? Math.round(latency) : 0
+  }
+}
+
+function parseHealth(text) {
+  var raw = safeJson(text)
+  if (!raw || raw.ok !== true) return null
+  var latency = Number(raw.latency_ms)
+  return {
+    healthy: raw.healthy === true,
+    detail: str(raw.detail, 300),
+    latency_ms: isFinite(latency) && latency >= 0 && latency <= 600000 ? Math.round(latency) : 0
+  }
+}
+
+// Seconds since the tunnel started, rendered as HH:MM:SS for the status card.
+function formatUptime(startedAt, nowMs) {
+  var start = Number(startedAt)
+  var now = Number(nowMs) / 1000
+  if (!isFinite(start) || !isFinite(now) || start <= 0) return "00:00:00"
+  var seconds = Math.max(0, Math.floor(now - start))
+  if (seconds > 359999) seconds = 359999
+  var h = Math.floor(seconds / 3600)
+  var m = Math.floor((seconds % 3600) / 60)
+  var s = seconds % 60
+  function pad(n) { return n < 10 ? "0" + n : String(n) }
+  return pad(h) + ":" + pad(m) + ":" + pad(s)
+}
+
+function profileMatches(profile, query) {
+  if (!profile || typeof profile !== "object") return false
+  var q = str(query, 64).trim().toLowerCase()
+  if (q === "") return true
+  var parts = [profile.name, profile.server, profile.type, protocolLabel(profile.type), ModelSafeStr(profile.username)]
+  for (var i = 0; i < parts.length; i++) {
+    if (String(parts[i] || "").toLowerCase().indexOf(q) !== -1) return true
+  }
+  return false
+}
+
+function ModelSafeStr(value) { return typeof value === "string" ? value : "" }
+
+// Filters the visible server list and keeps favorites pinned to the top while
+// preserving the saved order inside each group.
+function filterProfiles(list, query) {
+  var out = []
+  if (!Array.isArray(list)) return out
+  for (var i = 0; i < list.length; i++) {
+    if (profileMatches(list[i], query)) out.push({ profile: list[i], index: i })
+  }
+  out.sort(function (a, b) {
+    var fa = a.profile.favorite === true ? 0 : 1
+    var fb = b.profile.favorite === true ? 0 : 1
+    if (fa !== fb) return fa - fb
+    return a.index - b.index
+  })
+  var result = []
+  for (var j = 0; j < out.length; j++) result.push(out[j].profile)
+  return result
+}
+
 function supportsTls(type) {
-  return type !== "shadowsocks"
+  return type !== "shadowsocks" && type !== "socks"
 }
 
 function forcesTls(type) {
@@ -304,7 +413,11 @@ function supportsFlow(type) {
 }
 
 function supportsPassword(type) {
-  return type === "trojan" || type === "shadowsocks" || type === "hysteria2"
+  return type === "trojan" || type === "shadowsocks" || type === "hysteria2" || type === "socks"
+}
+
+function supportsUsername(type) {
+  return type === "socks"
 }
 
 function emptyProfile() {
@@ -315,6 +428,7 @@ function emptyProfile() {
     server: "",
     server_port: 443,
     uuid: "",
+    username: "",
     password: "",
     method: "aes-256-gcm",
     security: "auto",
@@ -328,7 +442,8 @@ function emptyProfile() {
       fingerprint: "chrome",
       reality: { enabled: false, public_key: "", short_id: "" }
     },
-    transport: { type: "tcp", path: "", host: "", service_name: "" }
+    transport: { type: "tcp", path: "", host: "", service_name: "" },
+    favorite: false
   }
 }
 

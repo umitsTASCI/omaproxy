@@ -53,6 +53,18 @@ BarWidget {
   property bool actionExitDone: false
   property string actionStdout: ""
   property string actionStderr: ""
+  property string searchQuery: ""
+  property int noticeCount: -1
+  property var exitInfo: ({})
+  property bool exitInfoLoading: false
+  property bool healthChecking: false
+  property bool healthChecked: false
+  property bool healthHealthy: false
+  property string healthDetail: ""
+  property real lastHealthAt: 0
+  property real lastAutoRotateAt: 0
+  property double nowMs: Date.now()
+  property var testQueue: []
 
   function profileById(id) {
     var list = root.profiles
@@ -85,6 +97,34 @@ BarWidget {
     }
     return options
   }
+  readonly property var filteredProfiles: Model.filterProfiles(root.profiles, root.searchQuery)
+  readonly property bool searching: root.searchQuery.trim() !== ""
+  readonly property bool testAllBusy: root.testingId !== "" || (root.testQueue && root.testQueue.length > 0)
+  readonly property string uptimeText: Model.formatUptime(root.runState.started_at, root.nowMs)
+  readonly property string exitIpLabel: (root.exitInfo && typeof root.exitInfo.ip === "string" && root.exitInfo.ip !== "") ? root.exitInfo.ip : "\u2014"
+  readonly property string exitLocationLabel: {
+    if (!root.exitInfo || typeof root.exitInfo !== "object") return "\u2014"
+    var parts = []
+    if (root.exitInfo.country) parts.push(root.exitInfo.country)
+    if (root.exitInfo.city) parts.push(root.exitInfo.city)
+    return parts.length > 0 ? parts.join(" \u00B7 ") : "\u2014"
+  }
+  readonly property string exitIspLabel: (root.exitInfo && typeof root.exitInfo.isp === "string") ? root.exitInfo.isp : ""
+  readonly property string healthLabel: {
+    if (!root.connected) return ""
+    if (root.healthChecking) return strings.t("health.checking")
+    if (!root.healthChecked) return ""
+    return root.healthHealthy ? strings.t("health.healthy") : strings.t("health.unhealthy")
+  }
+  readonly property color healthColor: (root.healthChecking || !root.healthChecked) ? root.dim : (root.healthHealthy ? root.accent : root.urgent)
+  readonly property var rotateOptions: [
+    { value: "0", label: strings.t("settings.rotate_off") },
+    { value: "5", label: strings.t("settings.rotate_minutes").arg(5) },
+    { value: "15", label: strings.t("settings.rotate_minutes").arg(15) },
+    { value: "30", label: strings.t("settings.rotate_minutes").arg(30) },
+    { value: "60", label: strings.t("settings.rotate_minutes").arg(60) },
+    { value: "120", label: strings.t("settings.rotate_minutes").arg(120) }
+  ]
   readonly property string routeName: {
     if (!root.activeProfile) return ""
     if (root.chainActive) return root.activeProfile.name + " \u2192 " + root.chainProfile.name
@@ -160,7 +200,11 @@ BarWidget {
     var text
     if (root.working) text = strings.t("tooltip.busy")
     else if (root.hasError) text = strings.t("tooltip.error").arg(strings.t(Model.errorKey(root.errorCode)))
-    else if (root.connected) text = strings.t("tooltip.connected").arg(root.connectedName).arg(root.connectedModeLabel)
+    else if (root.connected) {
+      var ip = root.exitInfo && typeof root.exitInfo.ip === "string" ? root.exitInfo.ip : ""
+      if (ip !== "") text = strings.t("tooltip.connected_ip").arg(root.connectedName).arg(root.connectedModeLabel).arg(ip)
+      else text = strings.t("tooltip.connected").arg(root.connectedName).arg(root.connectedModeLabel)
+    }
     else text = strings.t("tooltip.disconnected")
     return Model.sanitizeTooltip(text, 160)
   }
@@ -184,6 +228,11 @@ BarWidget {
     root.engineInfo = result.engine
     root.logTail = result.log_tail || ""
     root.statusLoaded = true
+    if (!result.runtime.running) {
+      if (root.exitInfo && root.exitInfo.ip) root.exitInfo = ({})
+      root.healthChecked = false
+      root.healthDetail = ""
+    }
     if (!root.portDirty) portSettingField.text = String(result.config.settings.port)
     if (!root.initialHandled) {
       root.initialHandled = true
@@ -265,11 +314,36 @@ BarWidget {
     root.actionError = ""
     root.actionDetail = ""
     if (!root.portDirty) portSettingField.text = String(result.config.settings.port)
+    if (!result.runtime.running) {
+      if (root.exitInfo && root.exitInfo.ip) root.exitInfo = ({})
+      root.healthChecked = false
+      root.healthDetail = ""
+    }
 
     // Start/check failures arrive as a valid payload with runtime.error.
     if (result.runtime.error !== "") return
 
-    if (noticeKey !== "") root.notice = noticeKey
+    root.noticeCount = -1
+    if (kind === "import-sub") {
+      var addedCount = typeof result.added_count === "number" ? result.added_count : 0
+      if (addedCount > 0) {
+        root.notice = "notice.sub_added"
+        root.noticeCount = addedCount
+        subField.text = ""
+      } else {
+        root.notice = "notice.sub_none"
+        root.noticeCount = -1
+      }
+      root.pruneLatencies()
+    } else if (kind === "export-link") {
+      if (typeof result.link === "string" && result.link !== "") {
+        try { Quickshell.clipboardText = result.link } catch (e) { }
+        root.notice = "notice.link_copied"
+      }
+    } else if (noticeKey !== "") {
+      root.notice = noticeKey
+    }
+
     if (kind === "add-link") {
       linkField.text = ""
       root.pruneLatencies()
@@ -285,6 +359,14 @@ BarWidget {
                || kind === "proxy-connect" || kind === "ip-change"
                || kind === "clipboard-connect" || kind === "clipboard-chain") {
       root.deleteConfirmId = ""
+      if (result.runtime.running) {
+        root.nowMs = Date.now()
+        root.healthChecked = true
+        root.healthHealthy = true
+        root.healthDetail = ""
+        root.lastHealthAt = Date.now()
+        root.fetchExitInfo()
+      }
     }
   }
 
@@ -309,13 +391,36 @@ BarWidget {
     root.latencies = next
   }
 
-  function testProfile(id) {
-    if (root.testingId !== "" || testProc.running || typeof id !== "string" || id === "") return
+  function startNextTest() {
+    if (root.testingId !== "" || testProc.running) return
+    if (!root.testQueue || root.testQueue.length === 0) return
+    var remaining = root.testQueue.slice(0)
+    var id = remaining.shift()
+    root.testQueue = remaining
+    if (typeof id !== "string" || id === "") {
+      root.startNextTest()
+      return
+    }
     root.testingId = id
     root.testTargetId = id
     testProc.command = [root.pythonPath, "-E", "-s", root.scriptPath, "test", id]
     testProc.running = true
     testWatchdog.restart()
+  }
+
+  function testProfile(id) {
+    if (root.testAllBusy || root.testingId !== "" || testProc.running || typeof id !== "string" || id === "") return
+    root.testQueue = [id]
+    root.startNextTest()
+  }
+
+  function testAllProfiles() {
+    if (root.testAllBusy || root.testingId !== "" || testProc.running) return
+    var ids = []
+    for (var i = 0; i < root.profiles.length; i++) ids.push(root.profiles[i].id)
+    if (ids.length === 0) return
+    root.testQueue = ids
+    root.startNextTest()
   }
 
   function handleTestOutput(text) {
@@ -383,6 +488,74 @@ BarWidget {
       return
     }
     root.runAction("clipboard-chain", ["chain-link", uri], 45000, "notice.chained")
+  }
+
+  function toggleFavorite(id) {
+    if (root.busy || typeof id !== "string" || id === "") return
+    root.runAction("favorite", ["favorite-profile", id], 10000, "")
+  }
+
+  function copyShareLink(id) {
+    if (root.busy || typeof id !== "string" || id === "") return
+    root.runAction("export-link", ["export-link", id], 12000, "")
+  }
+
+  function addSubscription() {
+    if (root.busy) return
+    var url = subField.text.trim()
+    if (url === "") return
+    root.runAction("import-sub", ["import-sub", url], 45000, "")
+  }
+
+  function fetchExitInfo() {
+    if (!root.connected || root.exitInfoLoading || exitIpProc.running) return
+    root.exitInfoLoading = true
+    exitIpProc.running = true
+    exitIpWatchdog.restart()
+  }
+
+  function handleExitOutput(text) {
+    root.exitInfoLoading = false
+    var info = Model.parseExitInfo(text)
+    if (info) root.exitInfo = info
+    else if (!root.connected) root.exitInfo = ({})
+  }
+
+  function checkHealth() {
+    if (!root.connected || root.healthChecking || checkProc.running) return
+    root.healthChecking = true
+    root.lastHealthAt = Date.now()
+    checkProc.running = true
+    checkWatchdog.restart()
+  }
+
+  function handleHealthOutput(text) {
+    root.healthChecking = false
+    var result = Model.parseHealth(text)
+    if (!result) return
+    root.healthChecked = true
+    root.healthHealthy = result.healthy
+    root.healthDetail = result.detail
+    if (!result.healthy && root.appSettings.auto_failover && root.connected && !root.busy) {
+      var now = Date.now()
+      if (now - root.lastAutoRotateAt > 60000) {
+        root.lastAutoRotateAt = now
+        root.changeIp()
+      }
+    }
+  }
+
+  function setRotateMinutes(value) {
+    if (root.busy) return
+    var minutes = parseInt(String(value), 10)
+    if (!isFinite(minutes) || minutes < 0 || minutes > 1440) return
+    if (minutes === root.appSettings.rotate_minutes) return
+    root.runAction("settings", ["settings", JSON.stringify({ rotate_minutes: minutes })], 10000, "")
+  }
+
+  function setAutoFailover(value) {
+    if (root.busy) return
+    root.runAction("settings", ["settings", JSON.stringify({ auto_failover: value === true })], 10000, "")
   }
 
   function setMode(value) {
@@ -491,7 +664,11 @@ BarWidget {
     if (root.testingId === id) return root.popupFg
     var entry = root.latencies[id]
     if (!entry) return root.dim
-    if (typeof entry.ms === "number") return root.accent
+    if (typeof entry.ms === "number") {
+      if (entry.ms < 150) return root.accent
+      if (entry.ms < 400) return root.popupFg
+      return root.urgent
+    }
     return root.urgent
   }
 
@@ -500,9 +677,32 @@ BarWidget {
       root.page = "main"
       root.deleteConfirmId = ""
       root.notice = ""
+      root.noticeCount = -1
+      root.searchQuery = ""
+      if (typeof searchField !== "undefined") searchField.text = ""
       root.portDirty = false
       portSettingField.text = String(root.appSettings.port)
       root.refreshStatus()
+      if (root.connected) {
+        root.fetchExitInfo()
+        if (Date.now() - root.lastHealthAt > 30000) root.checkHealth()
+      }
+    }
+  }
+
+  onNoticeChanged: {
+    if (root.notice === "") root.noticeCount = -1
+  }
+
+  onConnectedChanged: {
+    if (root.connected) {
+      root.nowMs = Date.now()
+      root.fetchExitInfo()
+    } else {
+      root.exitInfo = ({})
+      root.healthChecked = false
+      root.healthChecking = false
+      root.healthDetail = ""
     }
   }
 
@@ -536,8 +736,8 @@ BarWidget {
     bar: root.bar
     owner: root
     open: root.popupOpen
-    contentWidth: popup.fittedContentWidth(Style.space(380))
-    contentHeight: popup.fittedContentHeight(root.page === "edit" ? root.editDesiredHeight : mainColumn.implicitHeight, Style.space(640))
+    contentWidth: popup.fittedContentWidth(Style.space(420))
+    contentHeight: popup.fittedContentHeight(root.page === "edit" ? root.editDesiredHeight : mainColumn.implicitHeight, Style.space(680))
 
     // ---- main page
     Flickable {
@@ -555,56 +755,194 @@ BarWidget {
         width: mainFlick.width
         spacing: Style.space(12)
 
-        // Header
-        Row {
+        // Connection overview card
+        BorderSurface {
           width: parent.width
-          spacing: Style.space(8)
-
-          Text {
-            id: headerGlyph
-            textFormat: Text.PlainText
-            text: root.headerGlyph
-            color: root.connected ? root.accent : (root.hasError ? root.urgent : root.dim)
-            font.family: Style.font.family
-            font.pixelSize: Style.font.iconLarge
-            anchors.verticalCenter: parent.verticalCenter
-          }
+          height: heroCol.implicitHeight + Style.space(24)
+          color: root.connected ? Style.selectedFillFor(root.popupFg, root.accent)
+            : Style.normalFillFor(root.popupFg, root.accent)
+          borderSpec: Border.controlSpec("normal", root.connected ? root.accent : root.popupFg, root.accent)
+          radius: Style.cornerRadius
 
           Column {
-            width: parent.width - headerGlyph.width - statusChip.width - 2 * parent.spacing
-            spacing: Style.space(1)
-
-            Text {
-              textFormat: Text.PlainText
-              text: strings.t("app.name")
-              color: root.popupFg
-              font.family: Style.font.family
-              font.pixelSize: Style.font.title
-              font.bold: true
-              width: parent.width
-              elide: Text.ElideRight
-            }
-
-            Text {
-              textFormat: Text.PlainText
-              text: root.headerSubtitle
-              color: root.dim
-              font.family: Style.font.family
-              font.pixelSize: Style.font.caption
-              width: parent.width
-              elide: Text.ElideRight
-            }
-          }
-
-          Text {
-            id: statusChip
-            textFormat: Text.PlainText
-            text: root.statusText
-            color: root.statusColor
-            font.family: Style.font.family
-            font.pixelSize: Style.font.bodySmall
-            font.bold: root.connected
+            id: heroCol
+            x: Style.space(12)
+            width: parent.width - Style.space(24)
             anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(10)
+
+            Row {
+              width: parent.width
+              spacing: Style.space(8)
+
+              Text {
+                id: headerGlyph
+                textFormat: Text.PlainText
+                text: root.headerGlyph
+                color: root.connected ? root.accent : (root.hasError ? root.urgent : root.dim)
+                font.family: Style.font.family
+                font.pixelSize: Style.font.iconLarge
+                anchors.verticalCenter: parent.verticalCenter
+              }
+
+              Column {
+                width: parent.width - headerGlyph.width - statusChip.width - 2 * parent.spacing
+                spacing: Style.space(1)
+
+                Text {
+                  textFormat: Text.PlainText
+                  text: strings.t("app.name")
+                  color: root.popupFg
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.title
+                  font.bold: true
+                  width: parent.width
+                  elide: Text.ElideRight
+                }
+
+                Text {
+                  textFormat: Text.PlainText
+                  text: root.headerSubtitle
+                  color: root.dim
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  width: parent.width
+                  elide: Text.ElideRight
+                }
+              }
+
+              Text {
+                id: statusChip
+                textFormat: Text.PlainText
+                text: root.statusText
+                color: root.statusColor
+                font.family: Style.font.family
+                font.pixelSize: Style.font.bodySmall
+                font.bold: root.connected
+                anchors.verticalCenter: parent.verticalCenter
+              }
+            }
+
+            // Live exit details while the tunnel is up.
+            Row {
+              visible: root.connected
+              width: parent.width
+              spacing: Style.space(10)
+
+              Column {
+                width: (parent.width - 2 * parent.spacing) * 0.33
+                spacing: Style.space(2)
+
+                FormLabel { text: strings.t("stats.exit_ip"); width: parent.width }
+
+                Row {
+                  width: parent.width
+                  spacing: Style.space(2)
+
+                  Text {
+                    textFormat: Text.PlainText
+                    text: root.exitInfoLoading ? "\u2026" : root.exitIpLabel
+                    color: root.popupFg
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.body
+                    font.bold: true
+                    width: parent.width - refreshIpButton.width - parent.spacing
+                    elide: Text.ElideRight
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+
+                  Button {
+                    id: refreshIpButton
+                    iconText: root.exitInfoLoading ? "\u{F0772}" : "\u{F0450}"
+                    iconSpinning: root.exitInfoLoading
+                    tooltipText: strings.t("stats.refresh")
+                    foreground: root.popupFg
+                    accent: root.accent
+                    fontSize: Style.font.caption
+                    iconSize: Style.font.caption
+                    horizontalPadding: Style.space(3)
+                    verticalPadding: Style.space(2)
+                    onClicked: root.fetchExitInfo()
+                  }
+                }
+              }
+
+              Column {
+                width: (parent.width - 2 * parent.spacing) * 0.40
+                spacing: Style.space(2)
+
+                FormLabel { text: strings.t("stats.location"); width: parent.width }
+
+                Text {
+                  textFormat: Text.PlainText
+                  text: root.exitLocationLabel
+                  color: root.popupFg
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.body
+                  width: parent.width
+                  elide: Text.ElideRight
+                }
+
+                Text {
+                  visible: root.exitIspLabel !== ""
+                  textFormat: Text.PlainText
+                  text: root.exitIspLabel
+                  color: root.dim
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  width: parent.width
+                  elide: Text.ElideRight
+                }
+              }
+
+              Column {
+                width: (parent.width - 2 * parent.spacing) * 0.27
+                spacing: Style.space(2)
+
+                FormLabel { text: strings.t("stats.uptime"); width: parent.width }
+
+                Text {
+                  textFormat: Text.PlainText
+                  text: root.uptimeText
+                  color: root.popupFg
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.body
+                  width: parent.width
+                  elide: Text.ElideRight
+                }
+
+                Row {
+                  width: parent.width
+                  spacing: Style.space(2)
+
+                  Text {
+                    visible: root.healthLabel !== ""
+                    textFormat: Text.PlainText
+                    text: root.healthLabel
+                    color: root.healthColor
+                    font.family: Style.font.family
+                    font.pixelSize: Style.font.caption
+                    width: parent.width - healthButton.width - parent.spacing
+                    elide: Text.ElideRight
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+
+                  Button {
+                    id: healthButton
+                    iconText: root.healthChecking ? "\u{F0772}" : "\u{F04C5}"
+                    iconSpinning: root.healthChecking
+                    tooltipText: strings.t("health.check")
+                    foreground: root.healthColor
+                    accent: root.accent
+                    fontSize: Style.font.caption
+                    iconSize: Style.font.caption
+                    horizontalPadding: Style.space(3)
+                    verticalPadding: Style.space(2)
+                    onClicked: root.checkHealth()
+                  }
+                }
+              }
+            }
           }
         }
 
@@ -885,7 +1223,9 @@ BarWidget {
         Text {
           visible: root.notice !== ""
           textFormat: Text.PlainText
-          text: root.notice !== "" ? strings.t(root.notice) : ""
+          text: root.notice !== ""
+            ? (root.noticeCount >= 0 ? strings.t(root.notice).arg(root.noticeCount) : strings.t(root.notice))
+            : ""
           color: root.accent
           font.family: Style.font.family
           font.pixelSize: Style.font.bodySmall
@@ -896,10 +1236,10 @@ BarWidget {
         // Servers header
         Row {
           width: parent.width
-          spacing: Style.space(8)
+          spacing: Style.space(6)
 
           Item {
-            width: parent.width - manualButton.width - parent.spacing
+            width: parent.width - testAllButton.width - manualButton.width - 2 * parent.spacing
             height: manualButton.implicitHeight
 
             Row {
@@ -930,6 +1270,22 @@ BarWidget {
           }
 
           Button {
+            id: testAllButton
+            iconText: root.testAllBusy ? "\u{F0772}" : "\u{F04C5}"
+            iconSpinning: root.testAllBusy
+            tooltipText: strings.t("servers.test_all")
+            bordered: true
+            focusable: true
+            foreground: root.popupFg
+            accent: root.accent
+            fontSize: Style.font.bodySmall
+            iconSize: Style.font.bodySmall
+            horizontalPadding: Style.space(8)
+            verticalPadding: Style.space(5)
+            onClicked: root.testAllProfiles()
+          }
+
+          Button {
             id: manualButton
             text: strings.t("servers.add_manual")
             iconText: "\u{F0415}"
@@ -942,6 +1298,40 @@ BarWidget {
             horizontalPadding: Style.space(8)
             verticalPadding: Style.space(5)
             onClicked: root.openNewProfile()
+          }
+        }
+
+        // Search / filter servers
+        Row {
+          visible: root.profiles.length >= 2
+          width: parent.width
+          spacing: Style.space(6)
+
+          TextField {
+            id: searchField
+            width: parent.width - (clearSearchButton.visible ? clearSearchButton.width + parent.spacing : 0)
+            foreground: root.popupFg
+            accent: root.accent
+            placeholderText: strings.t("servers.search")
+            maximumLength: 64
+            onTextEdited: root.searchQuery = text
+          }
+
+          Button {
+            id: clearSearchButton
+            visible: root.searching
+            text: strings.t("servers.clear_search")
+            bordered: true
+            focusable: true
+            foreground: root.popupFg
+            accent: root.accent
+            fontSize: Style.font.bodySmall
+            horizontalPadding: Style.space(8)
+            verticalPadding: Style.space(5)
+            onClicked: {
+              searchField.text = ""
+              root.searchQuery = ""
+            }
           }
         }
 
@@ -982,9 +1372,32 @@ BarWidget {
           }
         }
 
+        // No search results
+        BorderSurface {
+          visible: root.profiles.length > 0 && root.filteredProfiles.length === 0
+          width: parent.width
+          height: noMatchText.implicitHeight + Style.space(20)
+          color: Style.normalFillFor(root.popupFg, root.accent)
+          borderSpec: Border.controlSpec("normal", root.popupFg, root.accent)
+          radius: Style.cornerRadius
+
+          Text {
+            id: noMatchText
+            x: Style.space(12)
+            width: parent.width - Style.space(24)
+            anchors.verticalCenter: parent.verticalCenter
+            textFormat: Text.PlainText
+            text: strings.t("servers.no_match")
+            color: root.dim
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+            wrapMode: Text.WordWrap
+          }
+        }
+
         // Server rows
         Repeater {
-          model: root.profiles
+          model: root.filteredProfiles
 
           delegate: Column {
             id: rowWrap
@@ -1085,6 +1498,20 @@ BarWidget {
                   spacing: Style.space(2)
 
                   Button {
+                    text: rowWrap.modelData.favorite === true ? "\u2605" : "\u2606"
+                    tooltipText: rowWrap.modelData.favorite === true
+                      ? strings.t("servers.unfavorite").arg(rowWrap.modelData.name)
+                      : strings.t("servers.favorite").arg(rowWrap.modelData.name)
+                    foreground: rowWrap.modelData.favorite === true ? root.accent : root.dim
+                    accent: root.accent
+                    fontSize: Style.font.body
+                    iconSize: Style.font.body
+                    horizontalPadding: Style.space(4)
+                    verticalPadding: Style.space(4)
+                    onClicked: root.toggleFavorite(rowWrap.profId)
+                  }
+
+                  Button {
                     text: root.latencyLabel(rowWrap.profId)
                     iconText: root.testingId === rowWrap.profId ? "\u{F0772}" : "\u{F04C5}"
                     iconSpinning: root.testingId === rowWrap.profId
@@ -1096,6 +1523,18 @@ BarWidget {
                     horizontalPadding: Style.space(4)
                     verticalPadding: Style.space(4)
                     onClicked: root.testProfile(rowWrap.profId)
+                  }
+
+                  Button {
+                    iconText: "\u{F0192}"
+                    tooltipText: strings.t("servers.copy_link").arg(rowWrap.modelData.name)
+                    foreground: root.popupFg
+                    accent: root.accent
+                    fontSize: Style.font.body
+                    iconSize: Style.font.body
+                    horizontalPadding: Style.space(4)
+                    verticalPadding: Style.space(4)
+                    onClicked: root.copyShareLink(rowWrap.profId)
                   }
 
                   Button {
@@ -1246,6 +1685,53 @@ BarWidget {
             width: parent.width
             wrapMode: Text.WordWrap
           }
+
+          FormLabel {
+            text: strings.t("sub.title")
+            width: parent.width
+          }
+
+          Row {
+            width: parent.width
+            spacing: Style.space(6)
+
+            TextField {
+              id: subField
+              width: parent.width - subButton.width - parent.spacing
+              foreground: root.popupFg
+              accent: root.accent
+              placeholderText: strings.t("sub.placeholder")
+              maximumLength: 2048
+              onTextEdited: root.notice = ""
+              onAccepted: root.addSubscription()
+            }
+
+            Button {
+              id: subButton
+              text: root.busyKind === "import-sub" ? strings.t("status.working") : strings.t("sub.add")
+              iconText: root.busyKind === "import-sub" ? "\u{F0772}" : "\u{F0E2E}"
+              iconSpinning: root.busyKind === "import-sub"
+              bordered: true
+              focusable: true
+              foreground: root.popupFg
+              accent: root.accent
+              fontSize: Style.font.bodySmall
+              iconSize: Style.font.bodySmall
+              horizontalPadding: Style.space(8)
+              verticalPadding: Style.space(6)
+              onClicked: root.addSubscription()
+            }
+          }
+
+          Text {
+            textFormat: Text.PlainText
+            text: strings.t("sub.hint")
+            color: root.dim
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+            width: parent.width
+            wrapMode: Text.WordWrap
+          }
         }
 
         // Settings (collapsible)
@@ -1279,6 +1765,43 @@ BarWidget {
               description: strings.t("settings.auto_connect_desc")
               checked: root.appSettings.auto_connect === true
               onToggled: root.setAutoConnect(!root.appSettings.auto_connect)
+            }
+
+            FormSwitch {
+              label: strings.t("settings.auto_failover")
+              description: strings.t("settings.auto_failover_desc")
+              checked: root.appSettings.auto_failover === true
+              onToggled: root.setAutoFailover(!root.appSettings.auto_failover)
+            }
+
+            Column {
+              width: parent.width
+              spacing: Style.space(4)
+
+              FormLabel { text: strings.t("settings.rotate"); width: parent.width }
+
+              BoundDropdown {
+                width: parent.width
+                showLabel: false
+                modelValue: String(root.appSettings.rotate_minutes || 0)
+                options: root.rotateOptions
+                foreground: root.popupFg
+                background: Commons.Color.popups.background
+                popupBorder: Commons.Color.popups.border
+                accent: root.accent
+                fontFamily: Style.font.family
+                onChanged: function (value) { root.setRotateMinutes(value) }
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                text: strings.t("settings.rotate_desc")
+                color: root.dim
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                width: parent.width
+                wrapMode: Text.WordWrap
+              }
             }
 
             Row {
@@ -1533,6 +2056,39 @@ BarWidget {
     onExited: function (exitCode) {
       root.testingId = ""
       testWatchdog.stop()
+      if (root.testQueue && root.testQueue.length > 0) root.startNextTest()
+    }
+  }
+
+  Process {
+    id: exitIpProc
+    command: [root.pythonPath, "-E", "-s", root.scriptPath, "exit-ip"]
+    running: false
+
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.handleExitOutput(text)
+    }
+
+    onExited: function (exitCode) {
+      root.exitInfoLoading = false
+      exitIpWatchdog.stop()
+    }
+  }
+
+  Process {
+    id: checkProc
+    command: [root.pythonPath, "-E", "-s", root.scriptPath, "check"]
+    running: false
+
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.handleHealthOutput(text)
+    }
+
+    onExited: function (exitCode) {
+      root.healthChecking = false
+      checkWatchdog.stop()
     }
   }
 
@@ -1546,6 +2102,65 @@ BarWidget {
     onTriggered: {
       if (root.busy || root.resumeInFlight) return
       root.refreshStatus()
+    }
+  }
+
+  Timer {
+    id: uptimeTimer
+    interval: 1000
+    repeat: true
+    running: root.connected
+    onTriggered: root.nowMs = Date.now()
+  }
+
+  Timer {
+    id: autoRotateTimer
+    interval: Math.max(1, Number(root.appSettings.rotate_minutes || 0)) * 60000
+    repeat: true
+    running: root.connected && Number(root.appSettings.rotate_minutes || 0) > 0
+    onTriggered: {
+      if (!root.connected || root.busy) return
+      root.changeIp()
+    }
+  }
+
+  Timer {
+    id: healthTimer
+    interval: 45000
+    repeat: true
+    running: root.connected
+    onTriggered: {
+      if (root.connected && !root.busy && !root.healthChecking) root.checkHealth()
+    }
+  }
+
+  Timer {
+    id: exitInfoTimer
+    interval: 25000
+    repeat: true
+    running: root.connected && root.popupOpen
+    onTriggered: {
+      if (root.connected && !root.exitInfoLoading) root.fetchExitInfo()
+    }
+  }
+
+  Timer {
+    id: exitIpWatchdog
+    interval: 15000
+    repeat: false
+    onTriggered: {
+      if (exitIpProc.running) exitIpProc.signal(9)
+      root.exitInfoLoading = false
+    }
+  }
+
+  Timer {
+    id: checkWatchdog
+    interval: 12000
+    repeat: false
+    onTriggered: {
+      if (checkProc.running) checkProc.signal(9)
+      root.healthChecking = false
     }
   }
 
@@ -1599,6 +2214,7 @@ BarWidget {
         root.testingId = ""
         root.setLatency(id, { error: "timeout" })
       }
+      if (root.testQueue && root.testQueue.length > 0) root.startNextTest()
     }
   }
 }

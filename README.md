@@ -1,7 +1,7 @@
 # OmaProxy
 
 OmaProxy is an [Omarchy](https://omarchy.org) bar widget and popup for connecting to
-VLESS, VMess, Trojan, Shadowsocks and Hysteria2 servers through
+VLESS, VMess, Trojan, Shadowsocks, Hysteria2 and SOCKS5 servers through
 [sing-box](https://sing-box.sagernet.org).
 
 It works like a small desktop VPN client:
@@ -16,7 +16,18 @@ It works like a small desktop VPN client:
 ## Features
 
 - Paste a share link (`vless://`, `vmess://`, `trojan://`, `ss://`, `hysteria2://`,
-  `hy2://`) to add a server, or fill in every field by hand.
+  `hy2://`, `socks5://`) to add a server, or fill in every field by hand.
+- **Subscription import**: paste an `http(s)://` subscription URL and the plugin
+  downloads the list (plain or base64, up to 2 MB), adds every new server and skips
+  links that match an existing profile.
+- **Exit IP card**: while connected the popup shows the live exit IP, location, ISP,
+  round-trip latency and tunnel uptime, refreshed on demand and every 25 seconds while
+  open. The bar tooltip includes the exit IP too.
+- **Favorites and search**: star servers to pin them to the top, and filter the list
+  by name, address or protocol. Favorites never change the order used by *Change IP*.
+- **Test all latencies**: one button measures every saved server in sequence and
+  colors the results (fast / medium / slow / failed).
+- **Share links**: copy a server back to the clipboard as a share link from its row.
 - **Paste & connect**: one button reads the share link from the clipboard, adds it
   (or reuses an identical saved profile), switches to system-proxy mode and connects
   immediately. LAN servers such as `vless://…@192.168.49.1:8282` work the same way.
@@ -27,6 +38,11 @@ It works like a small desktop VPN client:
   short ID.
 - Multiple saved profiles, one-click switching (also while connected), inline edit
   and delete confirmation, per-server TCP latency check.
+- **Health checks**: a periodic probe through the tunnel updates the Healthy /
+  Unhealthy badge. With *Auto failover* enabled, a failed check switches to the next
+  server automatically.
+- **Auto IP rotation**: optionally change the exit IP on a timer (off, 5, 15, 30, 60
+  or 120 minutes) while connected.
 - Two routing modes, switchable without leaving the popup.
 - **Two-hop server chaining**: send traffic through a first server and then a
   second exit server, with any protocol mix, in both TUN and system-proxy mode.
@@ -113,13 +129,24 @@ Proxy mode needs neither of these steps.
   With a chain active it rotates the exit hop and keeps the first hop fixed. With
   a single profile it restarts the same route for a fresh session. Use it to get a
   new exit IP in one click.
+- **Search and favorites.** The search box filters by server name, address or
+  protocol. The star on a row pins it to the top of the list.
 - **Latency.** The speedometer icon on each row measures TCP connect time to the
-  server's address and port. It does not test authentication or the proxy handshake.
+  server's address and port. The speedometer button next to the *Servers* heading
+  tests every server in sequence. It does not test authentication or the proxy
+  handshake.
+- **Exit IP and health.** While connected, the overview card shows exit IP, location,
+  ISP, uptime and health. The refresh icon re-reads the exit IP; the heartbeat button
+  runs a health check immediately. A check also runs automatically every 45 seconds.
+- **Share link.** The copy-link icon on a server row exports that profile as a share
+  link to the clipboard.
 - **Edit / delete.** Pencil opens the editor; the trash icon asks for an inline
   confirmation. Deleting the connected profile disconnects first.
 - **Settings.** *Connect on startup* tries to bring the tunnel up when the widget
-  loads. The *Local proxy port* (default `2080`, range 1024–65535) is the loopback
-  HTTP/SOCKS5 listener in both modes.
+  loads. *Auto failover* rotates to the next server if the periodic health check
+  fails. *Auto IP rotation* changes the exit IP on a timer while connected.
+  *Local proxy port* (default `2080`, range 1024–65535) is the loopback HTTP/SOCKS5
+  listener in both modes.
 
 ### Two-hop chain (optional)
 
@@ -181,7 +208,7 @@ with **Paste & chain**.
 ## Supported profiles and limits
 
 - Protocols: VLESS (including Reality and `xtls-rprx-vision` flow), VMess, Trojan,
-  Shadowsocks, Hysteria2.
+  Shadowsocks, Hysteria2, SOCKS5 (optional username/password, default port 1080).
 - Transports: `tcp`, `ws`, `grpc`, `http` (H2), `httpupgrade`.
 - TLS: SNI, ALPN, uTLS fingerprints (`chrome`, `firefox`, `edge`, `safari`, `360`,
   `qq`, `ios`, `android`, `random`, `randomized`), Reality public key + short ID,
@@ -205,10 +232,17 @@ with **Paste & chain**.
 | Engine log | `~/.local/state/omarchy-omaproxy/sing-box.log` | mode `0600`, truncated on each start |
 | Proxy env for future logins | `~/.config/environment.d/90-omarchy-omaproxy.conf` | exists only while a proxy-mode session is active |
 
-OmaProxy has no telemetry and makes no network calls of its own. It only runs
-`sing-box` against the server you configure. The generated DNS configuration uses
-Cloudflare `1.1.1.1` (plain DNS direct in proxy mode; DNS-over-HTTPS via the proxy in
-TUN mode). The latency button performs a TCP connect to your selected server.
+OmaProxy has no telemetry. It makes network requests only for features you use:
+
+- **Subscription import** fetches the `http(s)://` URL you paste (bounded to 2 MB).
+- **Exit IP card** queries `ip-api.com`, falling back to `ipwho.is` and
+  `api.ipify.org`, **through the active tunnel**, and displays the result.
+- **Health check** sends a small HTTP request through the tunnel to detect dead
+  connections.
+- **Latency test** performs a TCP connect to the selected server.
+
+The generated DNS configuration uses Cloudflare `1.1.1.1` (plain DNS direct in proxy
+mode; DNS-over-HTTPS via the proxy in TUN mode).
 
 ## Security notes
 
@@ -219,8 +253,10 @@ TUN mode). The latency button performs a TCP connect to your selected server.
   buttons: `pkexec pacman -S --needed --noconfirm -- sing-box` and
   `pkexec setcap cap_net_admin+ep <sing-box>`. The capability helper refuses to touch
   a binary that is not a root-owned, non-group/world-writable regular file.
-- Share links and profile fields are validated and bounded; the generated sing-box
-  configuration is checked with `sing-box check` before launch.
+- Share links and profile fields are validated and bounded; subscription downloads
+  are size-limited and only `http`/`https` URLs are accepted; exit-IP responses are
+  validated as real IP addresses; the generated sing-box configuration is checked
+  with `sing-box check` before launch.
 - A lock file prevents two actions from racing; state is written atomically; the
   engine is stopped and verified by PID/cmdline, and dead processes are detected
   (including across reboots via the kernel boot ID).
@@ -253,6 +289,12 @@ TUN mode). The latency button performs a TCP connect to your selected server.
   own first. Wrong credentials, expired TLS settings or an unreachable hop breaks
   the whole chain; check the engine log tail in the error box. Also check that the
   two hops are different profiles.
+- **Exit IP or location shows a dash** — the tunnel may still be starting, or the
+  IP lookup endpoints are unreachable through the server. Press the refresh icon
+  next to *Exit IP* to retry.
+- **Subscription import fails** — check that the URL starts with `http://` or
+  `https://`, is reachable, and returns share links (plain or base64). A failed
+  download leaves the saved profiles untouched.
 - **Port already in use** — change *Local proxy port* under Settings.
 
 ## Removal

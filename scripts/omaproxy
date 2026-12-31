@@ -11,6 +11,8 @@ and getcap. No shell is ever invoked (no shell=True, no eval).
 
 import base64
 import fcntl
+import http.client
+import ipaddress
 import json
 import os
 import re
@@ -18,13 +20,16 @@ import secrets
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 HOME = Path(os.environ.get("HOME") or str(Path.home()))
 
@@ -51,7 +56,7 @@ LOG_FILE = STATE_DIR / "sing-box.log"
 LOCK_FILE = STATE_DIR / "lock"
 ENV_FILE = _xdg("XDG_CONFIG_HOME", HOME / ".config") / "environment.d" / "90-omarchy-omaproxy.conf"
 
-PROTOCOLS = ("vless", "vmess", "trojan", "shadowsocks", "hysteria2")
+PROTOCOLS = ("vless", "vmess", "trojan", "shadowsocks", "hysteria2", "socks")
 SS_METHODS = (
     "aes-128-gcm",
     "aes-192-gcm",
@@ -113,6 +118,8 @@ def default_config():
             "active_profile": "",
             "chain_profile": "",
             "auto_connect": False,
+            "rotate_minutes": 0,
+            "auto_failover": False,
         },
     }
 
@@ -290,6 +297,7 @@ def normalize_profile(data):
 
     # ---- protocol fields
     uuid = clean_text(data.get("uuid", ""), 128, "uuid")
+    username = clean_text(data.get("username", ""), 128, "username")
     password = clean_text(data.get("password", ""), 512, "password", strip=False)
     method = clean_text(data.get("method", ""), 64, "method").lower()
     security = clean_text(data.get("security", ""), 32, "security").lower()
@@ -313,36 +321,44 @@ def normalize_profile(data):
     if ptype == "vless":
         if flow not in FLOWS:
             raise ValueError("unsupported flow")
-        password, method, security, alter_id = "", "", "", 0
+        username, password, method, security, alter_id = "", "", "", "", 0
     elif ptype == "vmess":
         flow = ""
         if not security:
             security = "auto"
         if security not in VMESS_SECURITY:
             raise ValueError("unsupported vmess security")
-        password, method = "", ""
+        username, password, method = "", "", ""
     elif ptype == "trojan":
         if not password:
             raise ValueError("password is required")
-        flow, method, security, alter_id = "", "", "", 0
+        username, flow, method, security, alter_id = "", "", "", "", 0
     elif ptype == "shadowsocks":
         if method not in SS_METHODS:
             raise ValueError("unsupported shadowsocks method")
         if not password:
             raise ValueError("password is required")
-        flow, security, alter_id = "", "", 0
+        username, flow, security, alter_id = "", "", "", 0
     elif ptype == "hysteria2":
         if not password:
             raise ValueError("password is required")
+        username, flow, method, security, alter_id = "", "", "", "", 0
+    elif ptype == "socks":
+        # SOCKS5 proxy profile (for example a local WARP proxy): credentials
+        # are optional and TLS/transport are not part of the protocol.
         flow, method, security, alter_id = "", "", "", 0
+        if password and not username:
+            raise ValueError("socks username is required when password is set")
 
     out.update({
         "uuid": uuid,
+        "username": username,
         "password": password,
         "method": method,
         "security": security,
         "alter_id": alter_id,
         "flow": flow,
+        "favorite": bool(data.get("favorite", False)),
     })
 
     # ---- TLS
@@ -350,7 +366,7 @@ def normalize_profile(data):
     tls_enabled = bool(tls_in.get("enabled", False))
     if ptype in ("trojan", "hysteria2"):
         tls_enabled = True
-    elif ptype == "shadowsocks":
+    elif ptype in ("shadowsocks", "socks"):
         tls_enabled = False
 
     sni = clean_text(tls_in.get("server_name", ""), 253, "sni").lower()
@@ -415,7 +431,7 @@ def normalize_profile(data):
     ttype = clean_text(tr_in.get("type", "tcp") or "tcp", 16, "transport").lower()
     if ttype == "h2":
         ttype = "http"
-    if ptype in ("shadowsocks", "hysteria2"):
+    if ptype in ("shadowsocks", "hysteria2", "socks"):
         ttype = "tcp"
     if ttype not in TRANSPORTS:
         raise ValueError("unsupported transport")
@@ -495,6 +511,12 @@ def load_config():
         auto = settings.get("auto_connect")
         if isinstance(auto, bool):
             cfg["settings"]["auto_connect"] = auto
+        rotate = settings.get("rotate_minutes")
+        if isinstance(rotate, int) and not isinstance(rotate, bool) and 0 <= rotate <= 1440:
+            cfg["settings"]["rotate_minutes"] = rotate
+        failover = settings.get("auto_failover")
+        if isinstance(failover, bool):
+            cfg["settings"]["auto_failover"] = failover
     profile_ids = {profile["id"] for profile in cfg["profiles"]}
     active = cfg["settings"]["active_profile"]
     chain = cfg["settings"]["chain_profile"]
@@ -720,6 +742,20 @@ def parse_link(uri):
 
     name = unquote(parts.fragment or "")
 
+    if scheme in ("socks", "socks5"):
+        if port is None:
+            port = 1080
+        return {
+            "type": "socks",
+            "name": name,
+            "server": hostname,
+            "server_port": port,
+            "username": unquote(parts.username or ""),
+            "password": unquote(parts.password or ""),
+            "tls": {"enabled": False},
+            "transport": {"type": "tcp", "path": "", "host": "", "service_name": ""},
+        }
+
     if scheme == "vless":
         if port is None:
             port = 443
@@ -829,6 +865,12 @@ def build_outbound(profile, tag="proxy", detour=""):
         outbound["password"] = profile["password"]
         if ptype == "shadowsocks":
             outbound["method"] = profile["method"]
+    elif ptype == "socks":
+        outbound["version"] = "5"
+        if profile.get("username"):
+            outbound["username"] = profile["username"]
+        if profile.get("password"):
+            outbound["password"] = profile["password"]
 
     tls = profile["tls"]
     if tls["enabled"]:
@@ -1482,7 +1524,7 @@ def cmd_resume():
 
 
 def profile_connection_key(profile):
-    keys = ("type", "server", "server_port", "uuid", "password", "method", "security", "alter_id", "flow", "tls", "transport")
+    keys = ("type", "server", "server_port", "uuid", "username", "password", "method", "security", "alter_id", "flow", "tls", "transport")
     return json.dumps({key: profile[key] for key in keys}, sort_keys=True, ensure_ascii=False)
 
 
@@ -1549,11 +1591,20 @@ def cmd_chain_link(uri):
 def cmd_save_profile(raw):
     try:
         data = parse_json_object(raw, "profile")
-        profile = normalize_profile(data)
     except ValueError as exc:
         return err("invalid_profile", str(exc))
     cfg = load_config()
-    existing = next((index for index, item in enumerate(cfg["profiles"]) if item["id"] == profile["id"]), None)
+    existing = None
+    raw_id = data.get("id") if isinstance(data.get("id"), str) else ""
+    if raw_id:
+        existing = next((index for index, item in enumerate(cfg["profiles"]) if item["id"] == raw_id), None)
+    # The editor form does not carry the favorite flag; keep it on edit.
+    if existing is not None and "favorite" not in data:
+        data["favorite"] = bool(cfg["profiles"][existing].get("favorite", False))
+    try:
+        profile = normalize_profile(data)
+    except ValueError as exc:
+        return err("invalid_profile", str(exc))
     if profile["id"] and existing is not None:
         cfg["profiles"][existing] = profile
     else:
@@ -1599,6 +1650,353 @@ def clear_error_if_idle():
         write_state(state)
 
 
+def cmd_favorite_profile(profile_id):
+    cfg = load_config()
+    profile = next((item for item in cfg["profiles"] if item["id"] == profile_id), None)
+    if profile is None:
+        return err("not_found", "profile not found")
+    profile["favorite"] = not bool(profile.get("favorite", False))
+    save_config(cfg)
+    return build_status({"saved_id": profile["id"], "favorite": profile["favorite"]})
+
+
+def build_share_link(profile):
+    ptype = profile["type"]
+    server = profile["server"]
+    host = f"[{server}]" if ":" in server and not server.startswith("[") else server
+    name = quote(profile.get("name", ""), safe="")
+    tls = profile["tls"]
+    tr = profile["transport"]
+
+    def common_tls_params(params):
+        if not tls["enabled"]:
+            return
+        if tls["server_name"]:
+            params.append(("sni", tls["server_name"]))
+        if tls["insecure"]:
+            params.append(("allowInsecure", "1"))
+        if tls["alpn"]:
+            params.append(("alpn", ",".join(tls["alpn"])))
+        if tls["fingerprint"]:
+            params.append(("fp", tls["fingerprint"]))
+        if tls["reality"]["enabled"]:
+            params.append(("security", "reality"))
+            params.append(("pbk", tls["reality"]["public_key"]))
+            if tls["reality"]["short_id"]:
+                params.append(("sid", tls["reality"]["short_id"]))
+        else:
+            params.append(("security", "tls"))
+
+    def transport_params(params):
+        if tr["type"] != "tcp":
+            params.append(("type", tr["type"]))
+        if tr["host"]:
+            params.append(("host", tr["host"]))
+        if tr["path"]:
+            params.append(("path", tr["path"]))
+        if tr["service_name"]:
+            params.append(("serviceName", tr["service_name"]))
+
+    if ptype == "vless":
+        params = []
+        common_tls_params(params)
+        transport_params(params)
+        if profile.get("flow"):
+            params.append(("flow", profile["flow"]))
+        if not tls["enabled"]:
+            params.append(("security", "none"))
+        query = urlencode(params)
+        return f"vless://{quote(profile['uuid'], safe='')}@{host}:{profile['server_port']}?{query}#{name}"
+
+    if ptype == "vmess":
+        data = {
+            "v": "2",
+            "ps": profile.get("name", ""),
+            "add": server,
+            "port": str(profile["server_port"]),
+            "id": profile["uuid"],
+            "aid": str(profile.get("alter_id", 0)),
+            "scy": profile.get("security") or "auto",
+            "net": tr["type"],
+            "type": "none",
+            "host": tr["host"],
+            "path": tr["service_name"] if tr["type"] == "grpc" else tr["path"],
+            "tls": "tls" if tls["enabled"] else "",
+            "sni": tls["server_name"],
+            "alpn": ",".join(tls["alpn"]),
+            "fp": tls["fingerprint"],
+        }
+        if tls["insecure"]:
+            data["allowInsecure"] = "1"
+        encoded = base64.b64encode(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).decode("ascii")
+        return "vmess://" + encoded
+
+    if ptype == "trojan":
+        params = []
+        common_tls_params(params)
+        transport_params(params)
+        query = urlencode(params)
+        return f"trojan://{quote(profile['password'], safe='')}@{host}:{profile['server_port']}?{query}#{name}"
+
+    if ptype == "shadowsocks":
+        creds = base64.b64encode(f"{profile['method']}:{profile['password']}".encode("utf-8")).decode("ascii").rstrip("=")
+        return f"ss://{creds}@{host}:{profile['server_port']}#{name}"
+
+    if ptype == "hysteria2":
+        params = []
+        common_tls_params(params)
+        query = urlencode(params)
+        return f"hysteria2://{quote(profile['password'], safe='')}@{host}:{profile['server_port']}?{query}#{name}"
+
+    if ptype == "socks":
+        auth = ""
+        if profile.get("username"):
+            auth = quote(profile["username"], safe="")
+            if profile.get("password"):
+                auth += ":" + quote(profile["password"], safe="")
+            auth += "@"
+        return f"socks5://{auth}{host}:{profile['server_port']}#{name}"
+
+    raise ValueError("unsupported protocol")
+
+
+def cmd_export_link(profile_id):
+    cfg = load_config()
+    profile = next((item for item in cfg["profiles"] if item["id"] == profile_id), None)
+    if profile is None:
+        return err("not_found", "profile not found")
+    try:
+        link = build_share_link(profile)
+    except ValueError as exc:
+        return err("export_failed", str(exc))
+    return build_status({"link": link, "exported_id": profile["id"]})
+
+
+def decode_subscription_links(raw_bytes):
+    try:
+        text = raw_bytes.decode("utf-8", errors="replace")
+    except Exception:
+        return []
+    stripped = text.strip()
+    if not stripped:
+        return []
+    # Most providers return base64 of newline-separated share links; some
+    # return plain links, sometimes wrapped in JSON-like text.
+    candidates = None
+    if "://" not in stripped:
+        decoded = b64_text(stripped)
+        if decoded:
+            candidates = decoded
+    if candidates is None:
+        candidates = stripped
+    links = []
+    for line in re.split(r"[\r\n]+", candidates):
+        line = line.strip()
+        if not line:
+            continue
+        scheme = line.split("://", 1)[0].lower() if "://" in line else ""
+        if scheme in ("vless", "vmess", "trojan", "ss", "hysteria2", "hy2", "socks", "socks5"):
+            links.append(line[:8192])
+    return links
+
+
+def cmd_import_sub(url):
+    url = (url or "").strip()
+    if not url or len(url) > 2048 or any(ch in url for ch in ("\n", "\r", "\x00")):
+        return err("invalid_input", "invalid subscription url")
+    try:
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError("url must start with http:// or https://")
+    except ValueError as exc:
+        return err("invalid_input", str(exc))
+    request = urllib.request.Request(url, headers={"User-Agent": "OmaProxy/2.0", "Accept": "*/*"})
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            raw = response.read(2 * 1024 * 1024 + 1)
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        return err("sub_failed", str(exc)[:300] or "could not fetch subscription")
+    if len(raw) > 2 * 1024 * 1024:
+        return err("sub_failed", "subscription is too large")
+    links = decode_subscription_links(raw)
+    if not links:
+        return err("no_links", "subscription contained no supported links")
+    with locked():
+        cfg = load_config()
+        added = 0
+        skipped = 0
+        for link in links:
+            before = len(cfg["profiles"])
+            try:
+                add_profile_from_link(cfg, link)
+            except ValueError:
+                skipped += 1
+                continue
+            if len(cfg["profiles"]) > before:
+                added += 1
+            else:
+                skipped += 1
+        if added:
+            save_config(cfg)
+        return build_status({"added_count": added, "skipped_count": skipped})
+
+
+def http_get_via_proxy(port, url, timeout=8.0):
+    parts = urlsplit(url)
+    host = parts.hostname
+    if not host:
+        return None
+    headers = {"User-Agent": "OmaProxy/2.0", "Accept": "application/json", "Connection": "close", "Host": host}
+    conn = None
+    try:
+        if parts.scheme == "https":
+            conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=timeout, context=ssl.create_default_context())
+            conn.set_tunnel(host, parts.port or 443)
+            target = parts.path or "/"
+            if parts.query:
+                target += "?" + parts.query
+        else:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+            target = url
+        conn.request("GET", target, headers=headers)
+        response = conn.getresponse()
+        body = response.read(64 * 1024 + 1)
+        if len(body) > 64 * 1024:
+            return None
+        return response.status, body
+    except (OSError, ssl.SSLError, http.client.HTTPException, ValueError):
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def valid_ip(value):
+    try:
+        ipaddress.ip_address(value)
+        return True
+    except ValueError:
+        return False
+
+
+def fetch_exit_info(port, timeout=8.0):
+    started = time.monotonic()
+    last_error = "no exit IP response"
+
+    def parse_ipapi(body):
+        try:
+            data = json.loads(body.decode("utf-8", errors="replace"))
+        except ValueError:
+            return None
+        if not isinstance(data, dict) or data.get("status") != "success":
+            return None
+        ip = clean_text(str(data.get("query", "")), 64, "ip")
+        if not valid_ip(ip):
+            return None
+        return {
+            "ip": ip,
+            "country": clean_text(str(data.get("country", "") or ""), 80, "country"),
+            "city": clean_text(str(data.get("city", "") or ""), 80, "city"),
+            "isp": clean_text(str(data.get("isp", "") or ""), 120, "isp"),
+        }
+
+    def parse_ipwho(body):
+        try:
+            data = json.loads(body.decode("utf-8", errors="replace"))
+        except ValueError:
+            return None
+        if not isinstance(data, dict) or data.get("success") is False:
+            return None
+        ip = clean_text(str(data.get("ip", "")), 64, "ip")
+        if not valid_ip(ip):
+            return None
+        connection = data.get("connection") if isinstance(data.get("connection"), dict) else {}
+        return {
+            "ip": ip,
+            "country": clean_text(str(data.get("country", "") or ""), 80, "country"),
+            "city": clean_text(str(data.get("city", "") or ""), 80, "city"),
+            "isp": clean_text(str(connection.get("isp", "") or connection.get("org", "") or ""), 120, "isp"),
+        }
+
+    def parse_ipify(body):
+        try:
+            data = json.loads(body.decode("utf-8", errors="replace"))
+        except ValueError:
+            return None
+        ip = clean_text(str(data.get("ip", "")), 64, "ip")
+        if not valid_ip(ip):
+            return None
+        return {"ip": ip, "country": "", "city": "", "isp": ""}
+
+    endpoints = (
+        ("http://ip-api.com/json/?fields=status,message,query,country,city,isp", parse_ipapi),
+        ("https://ipwho.is/", parse_ipwho),
+        ("https://api.ipify.org?format=json", parse_ipify),
+    )
+    for url, parser in endpoints:
+        remaining = timeout - (time.monotonic() - started)
+        if remaining <= 0.5:
+            break
+        result = http_get_via_proxy(port, url, min(6.0, remaining))
+        if not result:
+            last_error = "request failed"
+            continue
+        status, body = result
+        if status != 200:
+            last_error = f"HTTP {status}"
+            continue
+        parsed = parser(body)
+        if not parsed:
+            last_error = "unexpected response"
+            continue
+        parsed["latency_ms"] = int(round((time.monotonic() - started) * 1000))
+        return parsed, ""
+    return None, last_error
+
+
+def cmd_exit_ip():
+    with locked():
+        state = reconcile_state()
+    if not state["running"]:
+        return err("not_connected", "tunnel is not running")
+    info, detail = fetch_exit_info(state["port"])
+    if info is None:
+        return err("exit_ip_failed", detail or "could not read exit IP")
+    result = {"ok": True}
+    result.update(info)
+    return result
+
+
+def cmd_check():
+    with locked():
+        state = reconcile_state()
+    if not state["running"]:
+        return err("not_connected", "tunnel is not running")
+    started = time.monotonic()
+    healthy, detail = probe_tunnel(state["port"], timeout=6.0)
+    elapsed = int(round((time.monotonic() - started) * 1000))
+    if not healthy:
+        return {
+            "ok": True,
+            "healthy": False,
+            "detail": clean_log_text(str(detail or ""))[:300],
+            "latency_ms": 0,
+            "profile_id": state["profile_id"],
+            "chain_profile_id": state["chain_profile_id"],
+        }
+    return {
+        "ok": True,
+        "healthy": True,
+        "detail": "",
+        "latency_ms": elapsed,
+        "profile_id": state["profile_id"],
+        "chain_profile_id": state["chain_profile_id"],
+    }
+
+
 def cmd_settings(raw):
     try:
         data = parse_json_object(raw, "settings")
@@ -1617,6 +2015,15 @@ def cmd_settings(raw):
             if not isinstance(data["auto_connect"], bool):
                 raise ValueError("invalid auto_connect")
             cfg["settings"]["auto_connect"] = data["auto_connect"]
+        if "rotate_minutes" in data:
+            value = data["rotate_minutes"]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > 1440:
+                raise ValueError("invalid rotate_minutes")
+            cfg["settings"]["rotate_minutes"] = value
+        if "auto_failover" in data:
+            if not isinstance(data["auto_failover"], bool):
+                raise ValueError("invalid auto_failover")
+            cfg["settings"]["auto_failover"] = data["auto_failover"]
         if "active_profile" in data or "profile_id" in data:
             value = data.get("active_profile", data.get("profile_id"))
             if not isinstance(value, str) or (value and not ID_RE.match(value)):
@@ -1740,6 +2147,14 @@ def main(argv):
         if not argument:
             return err("invalid_input", "missing profile id")
         return cmd_test(argument)
+    if command == "exit-ip":
+        return cmd_exit_ip()
+    if command == "check":
+        return cmd_check()
+    if command == "import-sub":
+        if not argument:
+            return err("invalid_input", "missing subscription url")
+        return cmd_import_sub(argument)
 
     with locked():
         if command == "status":
@@ -1772,6 +2187,14 @@ def main(argv):
             if not argument:
                 return err("invalid_input", "missing profile id")
             return cmd_delete_profile(argument)
+        if command == "favorite-profile":
+            if not argument:
+                return err("invalid_input", "missing profile id")
+            return cmd_favorite_profile(argument)
+        if command == "export-link":
+            if not argument:
+                return err("invalid_input", "missing profile id")
+            return cmd_export_link(argument)
         if command == "settings":
             return cmd_settings(argument)
     return err("invalid_input", f"unknown command: {command}")

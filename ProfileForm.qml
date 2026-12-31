@@ -49,7 +49,8 @@ Item {
       { value: "vmess", label: "VMess" },
       { value: "trojan", label: "Trojan" },
       { value: "shadowsocks", label: "Shadowsocks" },
-      { value: "hysteria2", label: "Hysteria2" }
+      { value: "hysteria2", label: "Hysteria2" },
+      { value: "socks", label: "SOCKS5" }
     ]
   }
 
@@ -123,6 +124,7 @@ Item {
     portField.text = d.server_port ? String(d.server_port) : "443"
     protocol = Model.PROTOCOLS.indexOf(d.type) !== -1 ? d.type : "vless"
     uuidField.text = typeof d.uuid === "string" ? d.uuid : ""
+    usernameField.text = typeof d.username === "string" ? d.username : ""
     passwordField.text = typeof d.password === "string" ? d.password : ""
     showPassword = false
     method = Model.SS_METHODS.indexOf(d.method) !== -1 ? d.method : "aes-256-gcm"
@@ -168,6 +170,7 @@ Item {
       server: serverField.text.trim(),
       server_port: portField.text.trim(),
       uuid: (protocol === "vless" || protocol === "vmess") ? uuidField.text.trim() : "",
+      username: Model.supportsUsername(protocol) ? usernameField.text.trim() : "",
       password: Model.supportsPassword(protocol) ? passwordField.text : "",
       method: protocol === "shadowsocks" ? method : "",
       security: protocol === "vmess" ? security : "",
@@ -373,7 +376,23 @@ Item {
       }
     }
 
-    // ---- Password (Trojan, Shadowsocks, Hysteria2)
+    // ---- SOCKS5 username
+    Column {
+      visible: Model.supportsUsername(form.protocol)
+      width: parent.width
+      spacing: Style.space(4)
+      FormLabel { text: strings.t("form.username"); width: parent.width }
+      TextField {
+        id: usernameField
+        width: parent.width
+        foreground: form.fg
+        accent: form.accent
+        placeholderText: strings.t("form.username_placeholder")
+        onAccepted: form.submitted(form.buildProfile())
+      }
+    }
+
+    // ---- Password (Trojan, Shadowsocks, Hysteria2, SOCKS5)
     Column {
       visible: Model.supportsPassword(form.protocol)
       width: parent.width
