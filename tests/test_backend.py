@@ -68,6 +68,31 @@ class ParseLinkTests(unittest.TestCase):
         self.assertEqual(profile["transport"]["host"], "cdn.example.com")
         self.assertEqual(profile["tls"]["alpn"], ["h2", "http/1.1"])
 
+    def test_vmess_skip_cert_verify_and_sni(self):
+        payload = b64(json.dumps({
+            "v": "2",
+            "ps": "Skip Cert Node",
+            "add": "155.117.141.17",
+            "port": "1270",
+            "id": "11111111-2222-3333-4444-555555555555",
+            "aid": "0",
+            "scy": "auto",
+            "net": "tcp",
+            "tls": "tls",
+            "sni": "xmfhlpy.com",
+            "skip-cert-verify": True,
+        }))
+        profile = backend.normalize_profile(backend.parse_link("vmess://" + payload))
+        self.assertEqual(profile["tls"]["server_name"], "xmfhlpy.com")
+        self.assertTrue(profile["tls"]["insecure"])
+        payload2 = b64(json.dumps({
+            "v": "2", "ps": "Plain", "add": "example.org", "port": "443",
+            "id": "11111111-2222-3333-4444-555555555555", "aid": "0",
+            "net": "tcp", "tls": "tls", "sni": "example.org",
+        }))
+        plain = backend.normalize_profile(backend.parse_link("vmess://" + payload2))
+        self.assertFalse(plain["tls"]["insecure"])
+
     def test_vmess_grpc(self):
         payload = b64(json.dumps({
             "v": "2",
@@ -88,6 +113,13 @@ class ParseLinkTests(unittest.TestCase):
         self.assertEqual(profile["transport"]["service_name"], "mygrpc")
         self.assertTrue(profile["tls"]["enabled"])
         self.assertEqual(profile["tls"]["server_name"], "example.org")
+
+    def test_vless_skip_cert_verify_query(self):
+        profile = backend.normalize_profile(backend.parse_link(
+            "vless://11111111-2222-3333-4444-555555555555@example.com:443"
+            "?security=tls&sni=example.com&skip-cert-verify=1&type=tcp#S"
+        ))
+        self.assertTrue(profile["tls"]["insecure"])
 
     def test_trojan_password_and_tls(self):
         profile = backend.normalize_profile(
@@ -474,6 +506,7 @@ class StateAndSystemTests(unittest.TestCase):
             backend.cleanup_system_proxy,
             backend.stop_process,
             backend.pid_matches,
+            backend.probe_tunnel,
         )
         backend.engine_info = lambda: {"installed": True, "path": "/usr/bin/sing-box", "version": "", "tun_capable": False}
         backend.run_cmd = fake_run
@@ -482,6 +515,7 @@ class StateAndSystemTests(unittest.TestCase):
         backend.cleanup_system_proxy = lambda: None
         backend.stop_process = lambda state=None: None
         backend.pid_matches = lambda pid: pid == 4242
+        backend.probe_tunnel = lambda port, timeout=9.0: (True, "")
         try:
             res = backend.cmd_up(json.dumps({"chain_profile": "p-two"}))
             self.assertTrue(res["ok"], res)
@@ -522,6 +556,298 @@ class StateAndSystemTests(unittest.TestCase):
                 backend.cleanup_system_proxy,
                 backend.stop_process,
                 backend.pid_matches,
+                backend.probe_tunnel,
+            ) = originals
+
+    def test_rotate_ip_cycles_profiles_and_chains(self):
+        p1 = self.profile("p-one", "One")
+        p2 = self.profile("p-two", "Two")
+        p3 = self.profile("p-three", "Three")
+        self.save_profiles([p1, p2, p3], {"active_profile": "p-one", "mode": "proxy", "port": 2099})
+        calls = []
+        pids = {"next": 5000}
+
+        class FakeProc:
+            def __init__(self):
+                pids["next"] += 1
+                self.pid = pids["next"]
+
+            def poll(self):
+                return None
+
+        def fake_run(args, timeout=8, env=None):
+            calls.append(list(args))
+            return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+        originals = (
+            backend.engine_info,
+            backend.run_cmd,
+            backend.subprocess.Popen,
+            backend.apply_system_proxy,
+            backend.cleanup_system_proxy,
+            backend.stop_process,
+            backend.pid_matches,
+            backend.probe_tunnel,
+        )
+        backend.engine_info = lambda: {"installed": True, "path": "/usr/bin/sing-box", "version": "", "tun_capable": False}
+        backend.run_cmd = fake_run
+        backend.subprocess.Popen = lambda *args, **kwargs: FakeProc()
+        backend.apply_system_proxy = lambda port: True
+        backend.cleanup_system_proxy = lambda: None
+        backend.stop_process = lambda state=None: None
+        backend.pid_matches = lambda pid: True
+        backend.probe_tunnel = lambda port, timeout=9.0: (True, "")
+        try:
+            seen = []
+            for expect in ("p-two", "p-three", "p-one"):
+                res = backend.cmd_rotate()
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(res["config"]["settings"]["active_profile"], expect)
+                self.assertEqual(res["runtime"]["profile_id"], expect)
+                self.assertEqual(res["runtime"]["mode"], "proxy")
+                self.assertEqual(res["runtime"]["port"], 2099)
+                self.assertTrue(res["runtime"]["running"])
+                seen.append(res["runtime"]["pid"])
+            self.assertEqual(len(set(seen)), 3)
+            self.assertEqual(len([call for call in calls if "check" in call]), 3)
+
+            # One server has no alternative: restart the same route.
+            self.save_profiles([p1], {"active_profile": "p-one", "mode": "proxy", "port": 2099})
+            before = json.loads(backend.STATE_FILE.read_text(encoding="utf-8"))["pid"]
+            res = backend.cmd_rotate()
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["runtime"]["profile_id"], "p-one")
+            self.assertNotEqual(res["runtime"]["pid"], before)
+
+            # Chain active: keep the first hop and rotate the exit only.
+            self.save_profiles([p1, p2, p3], {"active_profile": "p-one", "chain_profile": "p-two", "mode": "proxy", "port": 2099})
+            res = backend.cmd_rotate()
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["runtime"]["profile_id"], "p-one")
+            self.assertEqual(res["runtime"]["chain_profile_id"], "p-three")
+            res = backend.cmd_rotate()
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["runtime"]["profile_id"], "p-one")
+            self.assertEqual(res["runtime"]["chain_profile_id"], "p-two")
+
+            # No profiles at all: clean error.
+            self.save_profiles([], {})
+            res = backend.cmd_rotate()
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["error"], "profile_missing")
+        finally:
+            (
+                backend.engine_info,
+                backend.run_cmd,
+                backend.subprocess.Popen,
+                backend.apply_system_proxy,
+                backend.cleanup_system_proxy,
+                backend.stop_process,
+                backend.pid_matches,
+                backend.probe_tunnel,
+            ) = originals
+
+    def test_quick_proxy_link_connects_proxy_and_dedupes(self):
+        calls = []
+        pids = {"next": 6000}
+
+        class FakeProc:
+            def __init__(self):
+                pids["next"] += 1
+                self.pid = pids["next"]
+
+            def poll(self):
+                return None
+
+        def fake_run(args, timeout=8, env=None):
+            calls.append(list(args))
+            return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+        originals = (
+            backend.engine_info, backend.run_cmd, backend.subprocess.Popen,
+            backend.apply_system_proxy, backend.cleanup_system_proxy,
+            backend.stop_process, backend.pid_matches, backend.probe_tunnel,
+        )
+        backend.engine_info = lambda: {"installed": True, "path": "/usr/bin/sing-box", "version": "", "tun_capable": False}
+        backend.run_cmd = fake_run
+        backend.subprocess.Popen = lambda *args, **kwargs: FakeProc()
+        backend.apply_system_proxy = lambda port: True
+        backend.cleanup_system_proxy = lambda: None
+        backend.stop_process = lambda state=None: None
+        backend.pid_matches = lambda pid: pid > 6000
+        backend.probe_tunnel = lambda port, timeout=9.0: (True, "")
+        try:
+            link = (
+                "vless://11111111-2222-3333-4444-555555555555@192.168.49.1:8282"
+                "?security=none&type=tcp#NetShare"
+            )
+            res = backend.cmd_quick_proxy(link)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(len(res["config"]["profiles"]), 1)
+            profile_id = res["added_id"]
+            self.assertEqual(res["config"]["settings"]["active_profile"], profile_id)
+            self.assertEqual(res["config"]["settings"]["mode"], "proxy")
+            self.assertEqual(res["config"]["settings"]["chain_profile"], "")
+            self.assertTrue(res["runtime"]["running"])
+            self.assertEqual(res["runtime"]["profile_id"], profile_id)
+            self.assertEqual(res["runtime"]["mode"], "proxy")
+            sb = json.loads(backend.SB_CONFIG.read_text(encoding="utf-8"))
+            self.assertEqual(sb["outbounds"][0]["server"], "192.168.49.1")
+            self.assertEqual(sb["outbounds"][0]["server_port"], 8282)
+
+            # Pasting the same link again reuses the profile and stays single-hop.
+            p_other = self.profile("p-other", "Other")
+            cfg = backend.load_config()
+            cfg["profiles"].append(p_other)
+            cfg["settings"]["chain_profile"] = "p-other"
+            backend.save_config(cfg)
+            res2 = backend.cmd_quick_proxy(link)
+            self.assertTrue(res2["ok"], res2)
+            self.assertEqual(len(res2["config"]["profiles"]), 2)
+            self.assertEqual(res2["added_id"], profile_id)
+            self.assertEqual(res2["config"]["settings"]["active_profile"], profile_id)
+            self.assertEqual(res2["config"]["settings"]["chain_profile"], "")
+
+            res_bad = backend.cmd_quick_proxy("not a link")
+            self.assertFalse(res_bad["ok"])
+            self.assertEqual(res_bad["error"], "invalid_link")
+        finally:
+            (
+                backend.engine_info, backend.run_cmd, backend.subprocess.Popen,
+                backend.apply_system_proxy, backend.cleanup_system_proxy,
+                backend.stop_process, backend.pid_matches, backend.probe_tunnel,
+            ) = originals
+
+    def test_chain_link_adds_second_hop_and_connects(self):
+        p1 = self.profile("p-one", "One")
+        self.save_profiles([p1], {"active_profile": "p-one", "mode": "proxy", "port": 2099})
+        pids = {"next": 7000}
+
+        class FakeProc:
+            def __init__(self):
+                pids["next"] += 1
+                self.pid = pids["next"]
+
+            def poll(self):
+                return None
+
+        originals = (
+            backend.engine_info, backend.run_cmd, backend.subprocess.Popen,
+            backend.apply_system_proxy, backend.cleanup_system_proxy,
+            backend.stop_process, backend.pid_matches, backend.probe_tunnel,
+        )
+        backend.engine_info = lambda: {"installed": True, "path": "/usr/bin/sing-box", "version": "", "tun_capable": False}
+        backend.run_cmd = lambda args, timeout=8, env=None: type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+        backend.subprocess.Popen = lambda *args, **kwargs: FakeProc()
+        backend.apply_system_proxy = lambda port: True
+        backend.cleanup_system_proxy = lambda: None
+        backend.stop_process = lambda state=None: None
+        backend.pid_matches = lambda pid: pid > 7000
+        backend.probe_tunnel = lambda port, timeout=9.0: (True, "")
+        try:
+            link2 = (
+                "vless://aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee@192.168.49.1:8283"
+                "?security=none&type=tcp#Second"
+            )
+            res = backend.cmd_chain_link(link2)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(len(res["config"]["profiles"]), 2)
+            self.assertEqual(res["config"]["settings"]["active_profile"], "p-one")
+            chain_id = res["added_id"]
+            self.assertNotEqual(chain_id, "p-one")
+            self.assertEqual(res["config"]["settings"]["chain_profile"], chain_id)
+            self.assertTrue(res["runtime"]["running"])
+            self.assertEqual(res["runtime"]["profile_id"], "p-one")
+            self.assertEqual(res["runtime"]["chain_profile_id"], chain_id)
+
+            # A third link replaces the exit hop and reconnects.
+            link3 = (
+                "vless://12121212-3434-5656-7878-909090909090@192.168.49.1:8284"
+                "?security=none&type=tcp#Third"
+            )
+            first_pid = res["runtime"]["pid"]
+            res3 = backend.cmd_chain_link(link3)
+            self.assertTrue(res3["ok"], res3)
+            self.assertEqual(len(res3["config"]["profiles"]), 3)
+            self.assertEqual(res3["config"]["settings"]["active_profile"], "p-one")
+            self.assertEqual(res3["config"]["settings"]["chain_profile"], res3["added_id"])
+            self.assertNotEqual(res3["runtime"]["pid"], first_pid)
+            self.assertEqual(res3["runtime"]["chain_profile_id"], res3["added_id"])
+
+            # No other profile means there is nothing to chain on top of.
+            self.save_profiles([p1], {"active_profile": "p-one"})
+            same_as_p1 = (
+                "vless://11111111-2222-3333-4444-555555555555@example.com:443"
+                "?security=tls&type=tcp#One"
+            )
+            res_single = backend.cmd_chain_link(same_as_p1)
+            self.assertFalse(res_single["ok"])
+            self.assertEqual(res_single["error"], "invalid_input")
+        finally:
+            (
+                backend.engine_info, backend.run_cmd, backend.subprocess.Popen,
+                backend.apply_system_proxy, backend.cleanup_system_proxy,
+                backend.stop_process, backend.pid_matches, backend.probe_tunnel,
+            ) = originals
+
+    def test_up_probe_failure_marks_tls_error_and_stops_engine(self):
+        p1 = self.profile("p-one", "One")
+        self.save_profiles([p1], {"active_profile": "p-one", "mode": "proxy", "port": 2099})
+        stopped = []
+
+        class FakeProc:
+            pid = 8080
+
+            def poll(self):
+                return None
+
+        originals = (
+            backend.engine_info, backend.run_cmd, backend.subprocess.Popen,
+            backend.apply_system_proxy, backend.cleanup_system_proxy,
+            backend.stop_process, backend.pid_matches, backend.probe_tunnel,
+        )
+
+        popen_state = {"calls": 0}
+
+        def fake_popen(*args, **kwargs):
+            popen_state["calls"] += 1
+            out = kwargs.get("stdout")
+            if out is not None and popen_state["calls"] == 1:
+                out.write(b"ERROR tls: failed to verify certificate: x509: certificate is valid for xmfhlpy.com, not m.youtube.com\n")
+                out.flush()
+            return FakeProc()
+
+        def fake_stop(state=None):
+            stopped.append(dict(state or {}))
+
+        backend.engine_info = lambda: {"installed": True, "path": "/usr/bin/sing-box", "version": "", "tun_capable": False}
+        backend.run_cmd = lambda args, timeout=8, env=None: type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+        backend.subprocess.Popen = fake_popen
+        backend.apply_system_proxy = lambda port: True
+        backend.cleanup_system_proxy = lambda: None
+        backend.stop_process = fake_stop
+        backend.pid_matches = lambda pid: False
+        backend.probe_tunnel = lambda port, timeout=9.0: (False, "HTTP/1.1 502 Bad Gateway")
+        try:
+            res = backend.cmd_up("{}")
+            self.assertTrue(res["ok"], res)
+            self.assertFalse(res["runtime"]["running"])
+            self.assertEqual(res["runtime"]["error"], "tls_failed")
+            self.assertIn("xmfhlpy.com", res["runtime"]["error_detail"])
+            self.assertIn({"pid": 8080}, stopped)
+            self.assertFalse(backend.SB_CONFIG.exists())
+
+            # A plain failed probe without a TLS error is reported as no_internet.
+            backend.probe_tunnel = lambda port, timeout=9.0: (False, "connection refused")
+            res2 = backend.cmd_up("{}")
+            self.assertTrue(res2["ok"], res2)
+            self.assertFalse(res2["runtime"]["running"])
+            self.assertEqual(res2["runtime"]["error"], "no_internet")
+        finally:
+            (
+                backend.engine_info, backend.run_cmd, backend.subprocess.Popen,
+                backend.apply_system_proxy, backend.cleanup_system_proxy,
+                backend.stop_process, backend.pid_matches, backend.probe_tunnel,
             ) = originals
 
     def test_reconcile_boot_change_and_dead_pid(self):

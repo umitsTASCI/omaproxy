@@ -30,6 +30,9 @@ var ID_RE = /^[A-Za-z0-9_-]{1,64}$/
 
 var ERROR_KEYS = {
   invalid_link: "error.invalid_link",
+  no_internet: "error.no_internet",
+  tls_failed: "error.tls_failed",
+  clipboard_empty: "error.clipboard_empty",
   invalid_profile: "error.invalid_profile",
   invalid_input: "error.invalid_input",
   profile_missing: "error.profile_missing",

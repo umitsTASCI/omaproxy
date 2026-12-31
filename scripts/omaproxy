@@ -588,6 +588,12 @@ def host_port_from_text(value):
     return host, port
 
 
+def flag_true(value):
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def parse_link(uri):
     uri = (uri or "").strip()
     if not uri:
@@ -630,9 +636,10 @@ def parse_link(uri):
         tls_flag = str(data.get("tls", "") or "").lower()
         tls_enabled = tls_flag in ("tls", "reality", "1", "true")
         host = str(data.get("host", "") or "")
-        sni = str(data.get("sni", "") or "")
+        sni = str(data.get("sni", "") or data.get("serverName", "") or "")
         if not sni and tls_enabled and host:
             sni = host
+        insecure = any(flag_true(data.get(key)) for key in ("skip-cert-verify", "allowInsecure", "insecure"))
         alpn_raw = str(data.get("alpn", "") or "")
         return {
             "type": "vmess",
@@ -645,7 +652,7 @@ def parse_link(uri):
             "tls": {
                 "enabled": tls_enabled,
                 "server_name": sni,
-                "insecure": str(data.get("allowInsecure", "") or data.get("insecure", "")).lower() in ("1", "true", "yes"),
+                "insecure": insecure,
                 "alpn": [part.strip() for part in alpn_raw.split(",") if part.strip()],
                 "fingerprint": str(data.get("fp", "") or ""),
                 "reality": {"enabled": False, "public_key": "", "short_id": ""},
@@ -709,7 +716,7 @@ def parse_link(uri):
         return values[0] if values else default
 
     def q_bool(key):
-        return q(key, "").lower() in ("1", "true", "yes")
+        return flag_true(q(key, ""))
 
     name = unquote(parts.fragment or "")
 
@@ -729,7 +736,7 @@ def parse_link(uri):
             "tls": {
                 "enabled": tls_enabled,
                 "server_name": q("sni", ""),
-                "insecure": q_bool("allowInsecure") or q_bool("insecure"),
+                "insecure": q_bool("allowInsecure") or q_bool("insecure") or q_bool("skip-cert-verify"),
                 "alpn": [part.strip() for part in q("alpn", "").split(",") if part.strip()],
                 "fingerprint": q("fp", ""),
                 "reality": {
@@ -756,7 +763,7 @@ def parse_link(uri):
             "tls": {
                 "enabled": tls_enabled,
                 "server_name": q("sni", ""),
-                "insecure": q_bool("allowInsecure") or q_bool("insecure"),
+                "insecure": q_bool("allowInsecure") or q_bool("insecure") or q_bool("skip-cert-verify"),
                 "alpn": [part.strip() for part in q("alpn", "").split(",") if part.strip()],
                 "fingerprint": q("fp", ""),
                 "reality": {
@@ -785,7 +792,7 @@ def parse_link(uri):
             "tls": {
                 "enabled": True,
                 "server_name": q("sni", ""),
-                "insecure": q_bool("insecure") or q_bool("allowInsecure"),
+                "insecure": q_bool("insecure") or q_bool("allowInsecure") or q_bool("skip-cert-verify"),
                 "alpn": [part.strip() for part in q("alpn", "").split(",") if part.strip()],
                 "fingerprint": "",
                 "reality": {"enabled": False, "public_key": "", "short_id": ""},
@@ -1034,6 +1041,74 @@ def last_log_line():
     return lines[-1] if lines else ""
 
 
+def probe_http_connect(port, host, target_port, timeout):
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
+            deadline = time.time() + timeout
+            sock.settimeout(max(0.2, deadline - time.time()))
+            request = (
+                f"CONNECT {host}:{target_port} HTTP/1.1\r\n"
+                f"Host: {host}:{target_port}\r\n\r\n"
+            )
+            sock.sendall(request.encode("ascii"))
+            buf = b""
+            while b"\r\n\r\n" not in buf and len(buf) < 4096 and time.time() < deadline:
+                sock.settimeout(max(0.2, deadline - time.time()))
+                chunk = sock.recv(512)
+                if not chunk:
+                    break
+                buf += chunk
+            if b"\r\n\r\n" not in buf:
+                return False, "no reply from local proxy"
+            line = buf.split(b"\r\n", 1)[0].decode("ascii", "replace")
+            if not line.startswith(("HTTP/1.0 200", "HTTP/1.1 200")):
+                return False, line[:120]
+
+            # sing-box answers CONNECT 200 before the upstream handshake has
+            # finished. Send a real request so a dead outbound (TLS mismatch,
+            # rejected credentials) cannot masquerade as a working tunnel.
+            sock.settimeout(max(0.2, deadline - time.time()))
+            sock.sendall(
+                f"GET /generate_204 HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode("ascii")
+            )
+            reply = b""
+            while b"\r\n" not in reply and len(reply) < 2048 and time.time() < deadline:
+                sock.settimeout(max(0.2, deadline - time.time()))
+                chunk = sock.recv(512)
+                if not chunk:
+                    break
+                reply += chunk
+            if not reply:
+                return False, "tunnel closed before an HTTP response"
+            first = reply.split(b"\r\n", 1)[0].decode("ascii", "replace")
+            parts = first.split()
+            if len(parts) < 2 or not parts[0].startswith("HTTP/"):
+                return False, first[:120] or "invalid HTTP response"
+            try:
+                status = int(parts[1])
+            except ValueError:
+                return False, first[:120]
+            if 200 <= status < 400:
+                return True, ""
+            return False, first[:120]
+    except OSError as exc:
+        return False, str(exc)[:120]
+
+
+def probe_tunnel(port, timeout=9.0):
+    deadline = time.time() + timeout
+    last = "no probe response"
+    for host in ("www.gstatic.com", "cp.cloudflare.com"):
+        if time.time() >= deadline:
+            break
+        remaining = deadline - time.time()
+        ok, detail = probe_http_connect(port, host, 80, min(6.0, max(0.8, remaining)))
+        if ok:
+            return True, ""
+        last = detail or last
+    return False, last
+
+
 def remove_sb_config():
     try:
         SB_CONFIG.unlink()
@@ -1197,8 +1272,13 @@ def cmd_up(overrides_arg):
     except ValueError as exc:
         return err("invalid_input", str(exc))
 
+    force = False
     try:
         settings = cfg["settings"]
+        if "force" in overrides:
+            if not isinstance(overrides["force"], bool):
+                raise ValueError("invalid force flag")
+            force = overrides["force"]
         if "profile_id" in overrides:
             value = overrides["profile_id"]
             if not isinstance(value, str) or (value and not ID_RE.match(value)):
@@ -1247,7 +1327,7 @@ def cmd_up(overrides_arg):
         and state["mode"] == settings["mode"]
         and state["port"] == settings["port"]
     )
-    if same:
+    if same and not force:
         state["error"] = ""
         state["error_detail"] = ""
         write_state(state)
@@ -1317,6 +1397,21 @@ def cmd_up(overrides_arg):
             return fail("start_failed", detail or f"sing-box exited with status {code}")
         time.sleep(0.05)
 
+    # Running is not the same as working: a bad SNI, wrong credentials or a
+    # dead upstream leaves sing-box alive while every connection fails. Probe
+    # through the local mixed inbound before calling the tunnel connected.
+    healthy, probe_detail = probe_tunnel(settings["port"])
+    if not healthy:
+        try:
+            stop_process({"pid": proc.pid})
+        except Exception:
+            pass
+        tail = read_log_tail(12)
+        detail = tail or probe_detail or "tunnel probe failed"
+        low = detail.lower()
+        code = "tls_failed" if ("certificate" in low or "x509:" in low or "tls: failed" in low) else "no_internet"
+        return fail(code, detail)
+
     fresh = default_state()
     fresh.update({
         "running": True,
@@ -1343,6 +1438,35 @@ def cmd_down():
     return build_status()
 
 
+def cmd_rotate():
+    """One-tap IP change: move to the next server and reconnect.
+
+    With a chain active the exit hop rotates, keeping the first hop fixed.
+    With no alternative server the same route is restarted to ask for a fresh
+    session. Always reconnects, even when the engine was stopped.
+    """
+    cfg = load_config()
+    profiles = cfg["profiles"]
+    if not profiles:
+        return err("profile_missing", "select a server profile first")
+    ids = [item["id"] for item in profiles]
+    settings = cfg["settings"]
+    active_id = settings["active_profile"] if settings["active_profile"] in ids else ids[0]
+    chain_id = settings["chain_profile"]
+    if chain_id not in ids or chain_id == active_id:
+        chain_id = ""
+    overrides = {"force": True}
+    if chain_id:
+        candidates = [pid for pid in ids if pid != active_id]
+        current = candidates.index(chain_id) if chain_id in candidates else -1
+        overrides["chain_profile"] = candidates[(current + 1) % len(candidates)]
+        if settings["active_profile"] != active_id:
+            overrides["profile_id"] = active_id
+    else:
+        overrides["profile_id"] = ids[(ids.index(active_id) + 1) % len(ids)]
+    return cmd_up(json.dumps(overrides))
+
+
 def cmd_resume():
     cfg = load_config()
     if not cfg["settings"]["auto_connect"] or not cfg["settings"]["active_profile"]:
@@ -1357,19 +1481,69 @@ def cmd_resume():
     return cmd_up("")
 
 
-def cmd_add_link(uri):
-    cfg = load_config()
-    try:
-        raw = parse_link(uri)
-        profile = normalize_profile(raw)
-    except ValueError as exc:
-        return err("invalid_link", str(exc))
+def profile_connection_key(profile):
+    keys = ("type", "server", "server_port", "uuid", "password", "method", "security", "alter_id", "flow", "tls", "transport")
+    return json.dumps({key: profile[key] for key in keys}, sort_keys=True, ensure_ascii=False)
+
+
+def add_profile_from_link(cfg, uri):
+    raw = parse_link(uri)
+    profile = normalize_profile(raw)
+    key = profile_connection_key(profile)
+    for existing in cfg["profiles"]:
+        if profile_connection_key(existing) == key:
+            return existing
     profile["id"] = new_profile_id(cfg)
     cfg["profiles"].append(profile)
     if not cfg["settings"]["active_profile"]:
         cfg["settings"]["active_profile"] = profile["id"]
+    return profile
+
+
+def cmd_add_link(uri):
+    cfg = load_config()
+    try:
+        profile = add_profile_from_link(cfg, uri)
+    except ValueError as exc:
+        return err("invalid_link", str(exc))
     save_config(cfg)
     return build_status({"added_id": profile["id"]})
+
+
+def cmd_quick_proxy(uri):
+    cfg = load_config()
+    try:
+        profile = add_profile_from_link(cfg, uri)
+    except ValueError as exc:
+        return err("invalid_link", str(exc))
+    cfg["settings"]["active_profile"] = profile["id"]
+    cfg["settings"]["chain_profile"] = ""
+    save_config(cfg)
+    res = cmd_up(json.dumps({"profile_id": profile["id"], "chain_profile": "", "mode": "proxy"}))
+    if isinstance(res, dict):
+        res["added_id"] = profile["id"]
+    return res
+
+
+def cmd_chain_link(uri):
+    cfg = load_config()
+    try:
+        profile = add_profile_from_link(cfg, uri)
+    except ValueError as exc:
+        return err("invalid_link", str(exc))
+    new_id = profile["id"]
+    others = [item["id"] for item in cfg["profiles"] if item["id"] != new_id]
+    if not others:
+        return err("invalid_input", "chain needs a second server profile")
+    settings = cfg["settings"]
+    active = settings["active_profile"] if settings["active_profile"] in others else others[0]
+    settings["active_profile"] = active
+    settings["chain_profile"] = new_id
+    save_config(cfg)
+    res = cmd_up(json.dumps({"profile_id": active, "chain_profile": new_id}))
+    if isinstance(res, dict):
+        res["added_id"] = new_id
+    return res
 
 
 def cmd_save_profile(raw):
@@ -1574,12 +1748,22 @@ def main(argv):
             return cmd_up(argument)
         if command == "down":
             return cmd_down()
+        if command == "rotate":
+            return cmd_rotate()
         if command == "resume":
             return cmd_resume()
         if command == "add-link":
             if not argument:
                 return err("invalid_input", "missing link")
             return cmd_add_link(argument)
+        if command == "quick-proxy":
+            if not argument:
+                return err("invalid_input", "missing link")
+            return cmd_quick_proxy(argument)
+        if command == "chain-link":
+            if not argument:
+                return err("invalid_input", "missing link")
+            return cmd_chain_link(argument)
         if command == "save-profile":
             if not argument:
                 return err("invalid_input", "missing profile")

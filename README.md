@@ -17,6 +17,9 @@ It works like a small desktop VPN client:
 
 - Paste a share link (`vless://`, `vmess://`, `trojan://`, `ss://`, `hysteria2://`,
   `hy2://`) to add a server, or fill in every field by hand.
+- **Paste & connect**: one button reads the share link from the clipboard, adds it
+  (or reuses an identical saved profile), switches to system-proxy mode and connects
+  immediately. LAN servers such as `vless://…@192.168.49.1:8282` work the same way.
 - Full manual profile editor: protocol, address/port, UUID/password, VLESS flow,
   VMess security and alter ID, Shadowsocks method, transport (`tcp`, `ws`, `grpc`,
   `http`, `httpupgrade`) with path/host/service name, TLS on/off, **SNI**, skip
@@ -27,6 +30,13 @@ It works like a small desktop VPN client:
 - Two routing modes, switchable without leaving the popup.
 - **Two-hop server chaining**: send traffic through a first server and then a
   second exit server, with any protocol mix, in both TUN and system-proxy mode.
+  **Paste & chain** reads a link from the clipboard and adds it as the second hop
+  while connected, so another tunnel, WARP or a local proxy can be layered on top.
+- **Connect health check**: after `sing-box` starts, the plugin probes the local
+  mixed port with a real HTTP request. If no traffic gets through, the engine is
+  stopped and the error box shows the reason (`tls_failed` for certificate/SNI
+  mismatches, `no_internet` otherwise) with the engine log tail instead of a false
+  “Connected”.
 - Connect on startup option and configurable local proxy port.
 - In-app setup for the two one-time steps: installing `sing-box` and granting the
   TUN permission.
@@ -94,7 +104,8 @@ Proxy mode needs neither of these steps.
 - **Left-click** the shield to open the popup. **Right-click** connects or
   disconnects using the current profile.
 - **Add a server.** Paste a share link into the field at the bottom and press
-  **Add**, or use **Manual** for the full form.
+  **Add**, or use **Manual** for the full form. **Paste & connect** reads the
+  clipboard and connects through that link in system-proxy mode in one step.
 - **Connect.** Pick a server row and press **Connect**. Clicking another server row
   or the other mode while connected reconnects through the new choice.
 - **Latency.** The speedometer icon on each row measures TCP connect time to the
@@ -107,10 +118,14 @@ Proxy mode needs neither of these steps.
 
 ### Two-hop chain (optional)
 
-With two or more saved servers, the **Chain (two hops)** card lets you pick a
-second server. Traffic then goes through the selected server (1st hop), through
+The **Chain (two hops)** card appears as soon as one server is saved. Pick a
+second server, paste a link with **Paste & chain**, or connect through a local
+proxy. Traffic then goes through the selected server (1st hop), through
 the chained server (2nd hop, the exit), and out to the internet. Both TUN and
-system-proxy modes support chaining.
+system-proxy modes support chaining. For example, to route the internet through
+a LAN proxy at `192.168.49.1:8282`, paste
+`vless://…@192.168.49.1:8282` with **Paste & connect`, or add it as the exit hop
+with **Paste & chain**.
 
 - **Off — single server** disables the chain; the selected server is used alone.
 - The selected server row is tagged **1st hop** and the chained server row is
@@ -214,6 +229,12 @@ TUN mode). The latency button performs a TCP connect to your selected server.
   `setcap` command above). If `sing-box` was updated, grant it again.
 - **`sing-box is not installed`** — install it from the popup or with
   `omarchy pkg add sing-box`.
+- **`tls_failed` / `no_internet` after connecting** — the engine started but the
+  health probe through the local proxy could not reach the internet, so the engine
+  was stopped. `tls_failed` means a certificate/SNI mismatch: fix the server name
+  (SNI) or enable *Skip certificate verification* in Edit. `no_internet` usually
+  means wrong credentials, a dead upstream or a missing route. The error box shows
+  the engine log tail.
 - **Tunnel starts then stops (`engine_exited` / `start_failed`)** — open the popup;
   the last lines of `~/.local/state/omarchy-omaproxy/sing-box.log` are shown in the
   error box. Common causes: wrong UUID/password/SNI, server unreachable, or another

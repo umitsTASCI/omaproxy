@@ -153,13 +153,19 @@ function profile(overrides = {}) {
   }
   assert.equal(M.errorKey("tun_cap_missing"), "error.tun_cap_missing")
   assert.equal(M.errorKey("chain_missing"), "error.chain_missing")
+  assert.equal(M.errorKey("clipboard_empty"), "error.clipboard_empty")
+  assert.equal(M.errorKey("no_internet"), "error.no_internet")
+  assert.equal(M.errorKey("tls_failed"), "error.tls_failed")
   assert.equal(M.errorKey("<script>"), "error.generic")
   assert.equal(M.errorKey(""), "")
-  for (const key of ["notice.added", "notice.saved", "notice.deleted", "notice.installed", "notice.cap_granted", "settings.port_applied"]) {
+  for (const key of ["notice.added", "notice.saved", "notice.deleted", "notice.installed", "notice.cap_granted", "notice.ip_changed", "notice.chained", "notice.clipboard_proxy", "settings.port_applied"]) {
     assert.ok(en[key] && tr[key], `missing notice string ${key}`)
   }
   for (const key of ["chain.title", "chain.second", "chain.off", "chain.desc", "chain.active_desc", "chain.first_tag", "chain.second_tag", "error.chain_missing"]) {
     assert.ok(en[key] && tr[key], `missing chain string ${key}`)
+  }
+  for (const key of ["action.ip_change", "action.ip_changing", "action.proxy_connect", "link.clipboard", "chain.clipboard", "chain.clipboard_tip", "error.clipboard_empty"]) {
+    assert.ok(en[key] && tr[key], `missing action string ${key}`)
   }
   for (const key of Object.keys(en)) {
     const placeholders = (s) => (s.match(/%\d/g) || []).sort().join(",")

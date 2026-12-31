@@ -94,6 +94,8 @@ BarWidget {
   readonly property bool working: root.busy || root.resumeInFlight
   readonly property bool toggleBusy: root.busyKind === "connect" || root.busyKind === "disconnect"
     || root.busyKind === "mode" || root.busyKind === "select"
+    || root.busyKind === "proxy-connect" || root.busyKind === "ip-change"
+    || root.busyKind === "clipboard-connect" || root.busyKind === "clipboard-chain"
   readonly property string errorCode: root.actionError !== "" ? root.actionError : root.runState.error
   readonly property string errorDetail: root.actionError !== "" ? root.actionDetail : root.runState.error_detail
   readonly property bool hasError: root.errorCode !== ""
@@ -124,7 +126,9 @@ BarWidget {
   readonly property string statusText: {
     if (root.toggleBusy) {
       if (root.busyKind === "disconnect") return strings.t("status.disconnecting")
-      if (root.busyKind === "connect") return strings.t("status.connecting")
+      if (root.busyKind === "connect" || root.busyKind === "proxy-connect"
+          || root.busyKind === "clipboard-connect" || root.busyKind === "clipboard-chain") return strings.t("status.connecting")
+      if (root.busyKind === "ip-change") return strings.t("action.ip_changing")
       return strings.t("status.working")
     }
     if (root.resumeInFlight) return strings.t("status.connecting")
@@ -277,7 +281,9 @@ BarWidget {
     } else if (kind === "settings") {
       root.portDirty = false
       portSettingField.text = String(result.config.settings.port)
-    } else if (kind === "connect" || kind === "disconnect" || kind === "mode" || kind === "select") {
+    } else if (kind === "connect" || kind === "disconnect" || kind === "mode" || kind === "select"
+               || kind === "proxy-connect" || kind === "ip-change"
+               || kind === "clipboard-connect" || kind === "clipboard-chain") {
       root.deleteConfirmId = ""
     }
   }
@@ -337,6 +343,46 @@ BarWidget {
     if (root.busy) return
     if (root.connected) root.runAction("disconnect", ["down"], 15000, "")
     else root.runAction("connect", ["up", "{}"], 25000, "")
+  }
+
+  function connectProxy() {
+    if (root.busy) return
+    root.runAction("proxy-connect", ["up", JSON.stringify({ mode: "proxy" })], 25000, "")
+  }
+
+  function changeIp() {
+    if (root.busy) return
+    root.runAction("ip-change", ["rotate"], 30000, "notice.ip_changed")
+  }
+
+  function clipboardLink() {
+    var raw = ""
+    try { raw = String(Quickshell.clipboardText || "") } catch (e) { raw = "" }
+    return raw.trim().slice(0, 8192)
+  }
+
+  function clipboardProxyConnect() {
+    if (root.busy) return
+    var uri = root.clipboardLink()
+    if (uri === "") {
+      root.actionError = "clipboard_empty"
+      root.actionDetail = ""
+      root.notice = ""
+      return
+    }
+    root.runAction("clipboard-connect", ["quick-proxy", uri], 45000, "notice.clipboard_proxy")
+  }
+
+  function chainFromClipboard() {
+    if (root.busy) return
+    var uri = root.clipboardLink()
+    if (uri === "") {
+      root.actionError = "clipboard_empty"
+      root.actionDetail = ""
+      root.notice = ""
+      return
+    }
+    root.runAction("clipboard-chain", ["chain-link", uri], 45000, "notice.chained")
   }
 
   function setMode(value) {
@@ -625,6 +671,44 @@ BarWidget {
             }
           }
 
+          Row {
+            width: parent.width
+            spacing: Style.space(8)
+
+            Button {
+              width: (parent.width - parent.spacing) / 2
+              text: root.busyKind === "proxy-connect" ? strings.t("connect.connecting") : strings.t("action.proxy_connect")
+              iconText: root.busyKind === "proxy-connect" ? "\u{F0772}" : Model.GLYPHS.proxy
+              iconSpinning: root.busyKind === "proxy-connect"
+              selected: root.connected && root.runState.mode === "proxy"
+              bordered: true
+              focusable: true
+              foreground: root.popupFg
+              accent: root.accent
+              fontSize: Style.font.bodySmall
+              iconSize: Style.font.bodySmall
+              horizontalPadding: Style.space(8)
+              verticalPadding: Style.space(6)
+              onClicked: root.connectProxy()
+            }
+
+            Button {
+              width: (parent.width - parent.spacing) / 2
+              text: root.busyKind === "ip-change" ? strings.t("action.ip_changing") : strings.t("action.ip_change")
+              iconText: root.busyKind === "ip-change" ? "\u{F0772}" : "\u{F0450}"
+              iconSpinning: root.busyKind === "ip-change"
+              bordered: true
+              focusable: true
+              foreground: root.popupFg
+              accent: root.accent
+              fontSize: Style.font.bodySmall
+              iconSize: Style.font.bodySmall
+              horizontalPadding: Style.space(8)
+              verticalPadding: Style.space(6)
+              onClicked: root.changeIp()
+            }
+          }
+
           Text {
             textFormat: Text.PlainText
             text: root.routeMode === "proxy" ? strings.t("mode.proxy_desc") : strings.t("mode.tun_desc")
@@ -639,7 +723,7 @@ BarWidget {
         // Two-hop chain: the selected server is the first hop, this dropdown
         // picks the second hop (the exit). TUN and proxy modes both chain.
         BorderSurface {
-          visible: root.profiles.length >= 2
+          visible: root.profiles.length >= 1
           width: parent.width
           height: chainCol.implicitHeight + Style.space(20)
           color: Style.normalFillFor(root.popupFg, root.accent)
@@ -696,6 +780,23 @@ BarWidget {
               accent: root.accent
               fontFamily: Style.font.family
               onChanged: function (value) { root.setChain(value) }
+            }
+
+            Button {
+              width: parent.width
+              text: root.busyKind === "clipboard-chain" ? strings.t("status.working") : strings.t("chain.clipboard")
+              iconText: root.busyKind === "clipboard-chain" ? "\u{F0772}" : "\u{F0192}"
+              iconSpinning: root.busyKind === "clipboard-chain"
+              bordered: true
+              focusable: true
+              foreground: root.popupFg
+              accent: root.accent
+              fontSize: Style.font.bodySmall
+              iconSize: Style.font.bodySmall
+              horizontalPadding: Style.space(8)
+              verticalPadding: Style.space(6)
+              tooltipText: strings.t("chain.clipboard_tip")
+              onClicked: root.chainFromClipboard()
             }
 
             Text {
@@ -1094,13 +1195,29 @@ BarWidget {
 
             TextField {
               id: linkField
-              width: parent.width - addButton.width - parent.spacing
+              width: parent.width - pasteButton.width - addButton.width - 2 * parent.spacing
               foreground: root.popupFg
               accent: root.accent
               placeholderText: strings.t("link.placeholder")
               maximumLength: 8192
               onTextEdited: root.notice = ""
               onAccepted: root.addLink()
+            }
+
+            Button {
+              id: pasteButton
+              text: root.busyKind === "clipboard-connect" ? strings.t("status.working") : strings.t("link.clipboard")
+              iconText: root.busyKind === "clipboard-connect" ? "\u{F0772}" : "\u{F0192}"
+              iconSpinning: root.busyKind === "clipboard-connect"
+              bordered: true
+              focusable: true
+              foreground: root.popupFg
+              accent: root.accent
+              fontSize: Style.font.bodySmall
+              iconSize: Style.font.bodySmall
+              horizontalPadding: Style.space(8)
+              verticalPadding: Style.space(6)
+              onClicked: root.clipboardProxyConnect()
             }
 
             Button {
