@@ -108,6 +108,11 @@ Proxy mode needs neither of these steps.
   clipboard and connects through that link in system-proxy mode in one step.
 - **Connect.** Pick a server row and press **Connect**. Clicking another server row
   or the other mode while connected reconnects through the new choice.
+- **Instant IP change.** The **Change IP** (*IP değiştir*) button switches to the
+  next saved server and reconnects immediately, even if the tunnel was stopped.
+  With a chain active it rotates the exit hop and keeps the first hop fixed. With
+  a single profile it restarts the same route for a fresh session. Use it to get a
+  new exit IP in one click.
 - **Latency.** The speedometer icon on each row measures TCP connect time to the
   server's address and port. It does not test authentication or the proxy handshake.
 - **Edit / delete.** Pencil opens the editor; the trash icon asks for an inline
