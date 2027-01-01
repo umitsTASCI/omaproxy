@@ -1825,34 +1825,160 @@ def cmd_down():
     return build_status()
 
 
-def cmd_rotate():
-    """One-tap IP change: move to the next server and reconnect.
+def endpoint_key(profile):
+    """Network exit endpoint of a profile; duplicates share the exit IP."""
+    server = str(profile.get("server", "")).strip().lower().strip("[]")
+    try:
+        port = int(profile.get("server_port", 0) or 0)
+    except (TypeError, ValueError):
+        port = 0
+    return (server, port)
 
-    With a chain active the exit hop rotates, keeping the first hop fixed.
-    With no alternative server the same route is restarted to ask for a fresh
-    session. Always reconnects, even when the engine was stopped.
+
+def cmd_rotate():
+    """One-tap IP change: move to a server with a different exit endpoint.
+
+    Profiles that point at the same server and port (for example the same
+    node imported twice or with different SNI) share the same exit IP, so they
+    are treated as one endpoint and never rotated between. After connecting,
+    the exit IP is checked; if it is unchanged (or the candidate fails) the
+    next distinct endpoint is tried. With no alternative endpoint the current
+    route is restarted once, and the result reports whether the IP actually
+    changed. With a chain active the exit hop rotates while the first hop
+    stays fixed.
     """
     cfg = load_config()
     profiles = cfg["profiles"]
     if not profiles:
         return err("profile_missing", "select a server profile first")
     ids = [item["id"] for item in profiles]
+    by_id = {item["id"]: item for item in profiles}
     settings = cfg["settings"]
     active_id = settings["active_profile"] if settings["active_profile"] in ids else ids[0]
     chain_id = settings["chain_profile"]
     if chain_id not in ids or chain_id == active_id:
         chain_id = ""
-    overrides = {"force": True}
-    if chain_id:
-        candidates = [pid for pid in ids if pid != active_id]
-        current = candidates.index(chain_id) if chain_id in candidates else -1
-        overrides["chain_profile"] = candidates[(current + 1) % len(candidates)]
-        if settings["active_profile"] != active_id:
-            overrides["profile_id"] = active_id
-    else:
-        overrides["profile_id"] = ids[(ids.index(active_id) + 1) % len(ids)]
-    return cmd_up(json.dumps(overrides))
 
+    state = reconcile_state()
+    was_running = bool(state["running"])
+    old_port = state["port"] if was_running else settings["port"]
+    old_ip = ""
+    if was_running:
+        info, _ = fetch_exit_info(old_port, timeout=4.0)
+        if info:
+            old_ip = str(info.get("ip", ""))
+
+    groups = []
+    group_index = {}
+    for prof in profiles:
+        key = endpoint_key(prof)
+        if key not in group_index:
+            group_index[key] = len(groups)
+            groups.append({"key": key, "profiles": [prof]})
+        else:
+            groups[group_index[key]]["profiles"].append(prof)
+
+    if chain_id:
+        current_profile = by_id[chain_id]
+        current_key = endpoint_key(current_profile)
+        fixed_key = endpoint_key(by_id[active_id])
+        candidates = [
+            group for group in groups
+            if group["key"] != current_key and group["key"] != fixed_key
+        ]
+    else:
+        current_profile = by_id[active_id]
+        current_key = endpoint_key(current_profile)
+        candidates = [group for group in groups if group["key"] != current_key]
+
+    current_index = group_index.get(current_key, -1)
+    if current_index >= 0:
+        candidates.sort(key=lambda group: (group_index[group["key"]] - current_index) % len(groups))
+
+    attempts = []
+    for group in candidates[:8]:
+        chosen = group["profiles"][0]
+        if chain_id:
+            attempts.append({"profile_id": active_id, "chain_profile": chosen["id"], "force": True})
+        else:
+            attempts.append({"profile_id": chosen["id"], "force": True})
+    if not attempts:
+        # Only one distinct endpoint: restart the same route once and check
+        # whether the provider handed out a new address.
+        if chain_id:
+            attempts.append({"profile_id": active_id, "chain_profile": chain_id, "force": True})
+        else:
+            attempts.append({"profile_id": active_id, "force": True})
+
+    original_overrides = {"profile_id": active_id, "chain_profile": chain_id, "force": True}
+
+    def restore_original():
+        try:
+            return cmd_up(json.dumps(original_overrides))
+        except Exception:
+            return None
+
+    last_result = None
+    last_connected = None
+    last_connected_ip = ""
+    saw_same_ip = False
+
+    for overrides in attempts:
+        result = cmd_up(json.dumps(overrides))
+        runtime = result.get("runtime") if isinstance(result, dict) else None
+        if (not isinstance(result, dict) or not result.get("ok")
+                or not isinstance(runtime, dict) or runtime.get("error")
+                or not runtime.get("running")):
+            last_result = result if isinstance(result, dict) else err("rotate_failed", "could not switch server")
+            continue
+        new_ip = ""
+        if old_ip or was_running:
+            info, _ = fetch_exit_info(runtime.get("port", settings["port"]), timeout=4.0)
+            if info:
+                new_ip = str(info.get("ip", ""))
+        if old_ip and new_ip and new_ip == old_ip:
+            saw_same_ip = True
+            last_connected = result
+            last_connected_ip = new_ip
+            continue
+        result["ip_changed"] = True
+        result["rotated_old_ip"] = old_ip
+        result["rotated_new_ip"] = new_ip
+        return result
+
+    if saw_same_ip and last_connected is not None:
+        current_runtime = last_connected.get("runtime", {})
+        moved = (current_runtime.get("profile_id") != active_id
+                 or current_runtime.get("chain_profile_id") != chain_id)
+        if was_running and moved:
+            restored = restore_original()
+            if isinstance(restored, dict):
+                if not restored.get("ok") or restored.get("runtime", {}).get("error"):
+                    return restored
+                if restored.get("runtime", {}).get("running"):
+                    restored["ip_changed"] = False
+                    restored["ip_unchanged"] = True
+                    restored["rotated_old_ip"] = old_ip
+                    restored["rotated_new_ip"] = last_connected_ip
+                    return restored
+                return restored
+        last_connected["ip_changed"] = False
+        last_connected["ip_unchanged"] = True
+        last_connected["rotated_old_ip"] = old_ip
+        last_connected["rotated_new_ip"] = last_connected_ip
+        return last_connected
+
+    if was_running:
+        restored = restore_original()
+        if isinstance(restored, dict):
+            if restored.get("ok") and restored.get("runtime", {}).get("running"):
+                restored["ip_changed"] = False
+                restored["rotate_failed"] = True
+                return restored
+            return restored
+    if isinstance(last_result, dict):
+        return last_result
+    return err("rotate_failed", "all servers failed")
 
 def cmd_resume():
     cfg = load_config()

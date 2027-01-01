@@ -405,6 +405,22 @@ BarWidget {
       }
       root.backupImportsChanged()
       root.pruneLatencies()
+    } else if (kind === "ip-change") {
+      if (result.ip_changed === true) {
+        var newIp = typeof result.rotated_new_ip === "string" ? result.rotated_new_ip : ""
+        if (newIp !== "") {
+          root.notice = "notice.ip_changed_to"
+          root.noticeArgs = [newIp]
+        } else {
+          root.notice = "notice.ip_changed"
+        }
+      } else if (result.ip_unchanged === true) {
+        root.notice = "notice.ip_unchanged"
+      } else if (result.rotate_failed === true) {
+        root.notice = "notice.rotate_failed"
+      } else if (noticeKey !== "") {
+        root.notice = noticeKey
+      }
     } else if (noticeKey !== "") {
       root.notice = noticeKey
     }
@@ -593,7 +609,7 @@ BarWidget {
 
   function changeIp() {
     if (root.busy) return
-    root.runAction("ip-change", ["rotate"], 30000, "notice.ip_changed")
+    root.runAction("ip-change", ["rotate"], 90000, "notice.ip_changed")
   }
 
   function clipboardLink() {

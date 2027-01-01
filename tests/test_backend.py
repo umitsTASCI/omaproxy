@@ -565,7 +565,13 @@ class StateAndSystemTests(unittest.TestCase):
         p1 = self.profile("p-one", "One")
         p2 = self.profile("p-two", "Two")
         p3 = self.profile("p-three", "Three")
+        p1["server"] = "one.example.org"
+        p2["server"] = "two.example.org"
+        p3["server"] = "three.example.org"
         self.save_profiles([p1, p2, p3], {"active_profile": "p-one", "mode": "proxy", "port": 2099})
+        state = backend.default_state()
+        state.update({"running": True, "pid": 4999, "mode": "proxy", "port": 2099, "profile_id": "p-one"})
+        backend.write_state(state)
         calls = []
         pids = {"next": 5000}
 
@@ -581,6 +587,12 @@ class StateAndSystemTests(unittest.TestCase):
             calls.append(list(args))
             return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
+        def fake_fetch(port, timeout=8.0):
+            settings = backend.load_config()["settings"]
+            key = settings["chain_profile"] or settings["active_profile"]
+            ip = {"p-one": "10.0.0.1", "p-two": "10.0.0.2", "p-three": "10.0.0.3"}.get(key, "")
+            return ({"ip": ip, "country": "", "country_code": "", "city": "", "isp": "", "latency_ms": 1}, "")
+
         originals = (
             backend.engine_info,
             backend.run_cmd,
@@ -590,6 +602,7 @@ class StateAndSystemTests(unittest.TestCase):
             backend.stop_process,
             backend.pid_matches,
             backend.probe_tunnel,
+            backend.fetch_exit_info,
         )
         backend.engine_info = lambda: {"installed": True, "path": "/usr/bin/sing-box", "version": "", "tun_capable": False}
         backend.run_cmd = fake_run
@@ -599,9 +612,14 @@ class StateAndSystemTests(unittest.TestCase):
         backend.stop_process = lambda state=None: None
         backend.pid_matches = lambda pid: True
         backend.probe_tunnel = lambda port, timeout=9.0: (True, "")
+        backend.fetch_exit_info = fake_fetch
         try:
             seen = []
-            for expect in ("p-two", "p-three", "p-one"):
+            for expect, old_ip, new_ip in (
+                ("p-two", "10.0.0.1", "10.0.0.2"),
+                ("p-three", "10.0.0.2", "10.0.0.3"),
+                ("p-one", "10.0.0.3", "10.0.0.1"),
+            ):
                 res = backend.cmd_rotate()
                 self.assertTrue(res["ok"], res)
                 self.assertEqual(res["config"]["settings"]["active_profile"], expect)
@@ -609,17 +627,23 @@ class StateAndSystemTests(unittest.TestCase):
                 self.assertEqual(res["runtime"]["mode"], "proxy")
                 self.assertEqual(res["runtime"]["port"], 2099)
                 self.assertTrue(res["runtime"]["running"])
+                self.assertTrue(res["ip_changed"])
+                self.assertEqual(res["rotated_old_ip"], old_ip)
+                self.assertEqual(res["rotated_new_ip"], new_ip)
                 seen.append(res["runtime"]["pid"])
             self.assertEqual(len(set(seen)), 3)
             self.assertEqual(len([call for call in calls if "check" in call]), 3)
 
-            # One server has no alternative: restart the same route.
+            # One server has no alternative: restart the same route and report
+            # that the address did not change.
             self.save_profiles([p1], {"active_profile": "p-one", "mode": "proxy", "port": 2099})
             before = json.loads(backend.STATE_FILE.read_text(encoding="utf-8"))["pid"]
             res = backend.cmd_rotate()
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["runtime"]["profile_id"], "p-one")
             self.assertNotEqual(res["runtime"]["pid"], before)
+            self.assertFalse(res["ip_changed"])
+            self.assertTrue(res["ip_unchanged"])
 
             # Chain active: keep the first hop and rotate the exit only.
             self.save_profiles([p1, p2, p3], {"active_profile": "p-one", "chain_profile": "p-two", "mode": "proxy", "port": 2099})
@@ -627,6 +651,7 @@ class StateAndSystemTests(unittest.TestCase):
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["runtime"]["profile_id"], "p-one")
             self.assertEqual(res["runtime"]["chain_profile_id"], "p-three")
+            self.assertTrue(res["ip_changed"])
             res = backend.cmd_rotate()
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["runtime"]["profile_id"], "p-one")
@@ -647,6 +672,154 @@ class StateAndSystemTests(unittest.TestCase):
                 backend.stop_process,
                 backend.pid_matches,
                 backend.probe_tunnel,
+                backend.fetch_exit_info,
+            ) = originals
+
+    def test_rotate_skips_duplicate_endpoints(self):
+        p1 = self.profile("p-one", "One")
+        p2 = self.profile("p-two", "Two")
+        p3 = self.profile("p-three", "Three")
+        p1["server"] = "one.example.org"
+        p2["server"] = "one.example.org"  # duplicate endpoint (e.g. other SNI)
+        p3["server"] = "three.example.org"
+        self.save_profiles([p1, p2, p3], {"active_profile": "p-one", "mode": "proxy", "port": 2099})
+        state = backend.default_state()
+        state.update({"running": True, "pid": 5199, "mode": "proxy", "port": 2099, "profile_id": "p-one"})
+        backend.write_state(state)
+        starts = []
+        pids = {"next": 5200}
+
+        class FakeProc:
+            def __init__(self):
+                pids["next"] += 1
+                self.pid = pids["next"]
+
+            def poll(self):
+                return None
+
+        def fake_popen(*args, **kwargs):
+            starts.append(backend.load_config()["settings"]["active_profile"])
+            return FakeProc()
+
+        originals = (
+            backend.engine_info, backend.run_cmd, backend.subprocess.Popen,
+            backend.apply_system_proxy, backend.cleanup_system_proxy,
+            backend.stop_process, backend.pid_matches, backend.probe_tunnel,
+            backend.fetch_exit_info,
+        )
+        backend.engine_info = lambda: {"installed": True, "path": "/usr/bin/sing-box", "version": "", "tun_capable": False}
+        backend.run_cmd = lambda args, timeout=8, env=None: type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+        backend.subprocess.Popen = fake_popen
+        backend.apply_system_proxy = lambda port: True
+        backend.cleanup_system_proxy = lambda: None
+        backend.stop_process = lambda state=None: None
+        backend.pid_matches = lambda pid: True
+        backend.probe_tunnel = lambda port, timeout=9.0: (True, "")
+        backend.fetch_exit_info = lambda port, timeout=8.0: (
+            {"ip": "1.2.3.4", "country": "", "country_code": "", "city": "", "isp": "", "latency_ms": 1}, "")
+        try:
+            # Candidate p3 gives the same exit IP, so OmaProxy restores p1 and
+            # reports the IP as unchanged; duplicate p2 is never tried.
+            res = backend.cmd_rotate()
+            self.assertTrue(res["ok"], res)
+            self.assertFalse(res["ip_changed"])
+            self.assertTrue(res["ip_unchanged"])
+            self.assertEqual(res["runtime"]["profile_id"], "p-one")
+            self.assertTrue(res["runtime"]["running"])
+            self.assertEqual(starts, ["p-three", "p-one"])
+
+            # Only duplicate profiles: restart the same route once and report
+            # unchanged instead of pretending the IP changed.
+            self.save_profiles([p1, p2], {"active_profile": "p-one", "mode": "proxy", "port": 2099})
+            starts.clear()
+            res = backend.cmd_rotate()
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(res["ip_unchanged"])
+            self.assertEqual(res["runtime"]["profile_id"], "p-one")
+            self.assertEqual(starts, ["p-one"])
+        finally:
+            (
+                backend.engine_info, backend.run_cmd, backend.subprocess.Popen,
+                backend.apply_system_proxy, backend.cleanup_system_proxy,
+                backend.stop_process, backend.pid_matches, backend.probe_tunnel,
+                backend.fetch_exit_info,
+            ) = originals
+
+    def test_rotate_skips_failed_or_same_ip_candidates_and_restores_on_total_failure(self):
+        p1 = self.profile("p-one", "One")
+        p2 = self.profile("p-two", "Two")
+        p3 = self.profile("p-three", "Three")
+        p1["server"] = "one.example.org"
+        p2["server"] = "two.example.org"
+        p3["server"] = "three.example.org"
+        self.save_profiles([p1, p2, p3], {"active_profile": "p-one", "mode": "proxy", "port": 2099})
+        state = backend.default_state()
+        state.update({"running": True, "pid": 5399, "mode": "proxy", "port": 2099, "profile_id": "p-one"})
+        backend.write_state(state)
+        pids = {"next": 5400}
+        failing = {"p-two"}
+
+        class FakeProc:
+            def __init__(self):
+                pids["next"] += 1
+                self.pid = pids["next"]
+
+            def poll(self):
+                return None
+
+        def fake_probe(port, timeout=9.0):
+            active = backend.load_config()["settings"]["active_profile"]
+            if active in failing:
+                return False, "HTTP/1.1 502 Bad Gateway"
+            return True, ""
+
+        def fake_fetch(port, timeout=8.0):
+            active = backend.load_config()["settings"]["active_profile"]
+            ip = {"p-one": "1.1.1.1", "p-two": "1.1.1.1", "p-three": "2.2.2.2"}.get(active, "")
+            return ({"ip": ip, "country": "", "country_code": "", "city": "", "isp": "", "latency_ms": 1}, "")
+
+        originals = (
+            backend.engine_info, backend.run_cmd, backend.subprocess.Popen,
+            backend.apply_system_proxy, backend.cleanup_system_proxy,
+            backend.stop_process, backend.pid_matches, backend.probe_tunnel,
+            backend.fetch_exit_info,
+        )
+        backend.engine_info = lambda: {"installed": True, "path": "/usr/bin/sing-box", "version": "", "tun_capable": False}
+        backend.run_cmd = lambda args, timeout=8, env=None: type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+        backend.subprocess.Popen = lambda *args, **kwargs: FakeProc()
+        backend.apply_system_proxy = lambda port: True
+        backend.cleanup_system_proxy = lambda: None
+        backend.stop_process = lambda state=None: None
+        backend.pid_matches = lambda pid: True
+        backend.probe_tunnel = fake_probe
+        backend.fetch_exit_info = fake_fetch
+        try:
+            res = backend.cmd_rotate()
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(res["ip_changed"])
+            self.assertEqual(res["runtime"]["profile_id"], "p-three")
+            self.assertEqual(res["rotated_old_ip"], "1.1.1.1")
+            self.assertEqual(res["rotated_new_ip"], "2.2.2.2")
+
+            # When every alternative fails, restore the original connection
+            # and report that the IP could not be changed.
+            self.save_profiles([p1, p2, p3], {"active_profile": "p-one", "mode": "proxy", "port": 2099})
+            state = backend.default_state()
+            state.update({"running": True, "pid": 5450, "mode": "proxy", "port": 2099, "profile_id": "p-one"})
+            backend.write_state(state)
+            failing.update({"p-two", "p-three"})
+            res = backend.cmd_rotate()
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(res["rotate_failed"])
+            self.assertFalse(res["ip_changed"])
+            self.assertEqual(res["runtime"]["profile_id"], "p-one")
+            self.assertTrue(res["runtime"]["running"])
+        finally:
+            (
+                backend.engine_info, backend.run_cmd, backend.subprocess.Popen,
+                backend.apply_system_proxy, backend.cleanup_system_proxy,
+                backend.stop_process, backend.pid_matches, backend.probe_tunnel,
+                backend.fetch_exit_info,
             ) = originals
 
     def test_quick_proxy_link_connects_proxy_and_dedupes(self):

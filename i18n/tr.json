@@ -337,5 +337,8 @@
   "chain.flow_title": "Etkin rota",
   "tools.ping_summary": "%2 sunucudan %1 test edildi",
   "error.tun_conflict": "Başka bir VPN veya TUN tüneli zaten etkin. Onu kesin ya da OmaProxy'yi Proxy veya Yerel moda alın.",
-  "error.port_in_use": "Yerel proxy portu başka bir uygulama tarafından kullanılıyor (ör. Throne). O uygulamayı kapatın ya da Ayarlar'dan başka bir port seçin."
+  "error.port_in_use": "Yerel proxy portu başka bir uygulama tarafından kullanılıyor (ör. Throne). O uygulamayı kapatın ya da Ayarlar'dan başka bir port seçin.",
+  "notice.ip_changed_to": "IP değişti: %1",
+  "notice.ip_unchanged": "IP değişmedi — farklı çıkış IP'si veren başka sunucu yok.",
+  "notice.rotate_failed": "IP değiştirilemedi — diğer sunuculara bağlanılamadı."
 }

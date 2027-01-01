@@ -140,10 +140,17 @@ Proxy mode needs neither of these steps.
 - **Connect.** Pick a server row and press **Connect**. Clicking another server row
   or the other mode while connected reconnects through the new choice.
 - **Instant IP change.** The **Change IP** (*IP değiştir*) button switches to the
-  next saved server and reconnects immediately, even if the tunnel was stopped.
-  With a chain active it rotates the exit hop and keeps the first hop fixed. With
-  a single profile it restarts the same route for a fresh session. Use it to get a
-  new exit IP in one click.
+  next saved server with a different exit endpoint and reconnects immediately,
+  even if the tunnel was stopped. Duplicate profiles that share the same server
+  and port (for example the same node imported twice or with a different SNI)
+  are skipped because they cannot change the exit IP. After connecting, OmaProxy
+  checks the exit IP; if it is unchanged it tries the next distinct endpoint,
+  and if none changes the address it restores the previous route and reports
+  *IP did not change*. When every alternative fails it restores the previous
+  connection and reports that too, so a failed rotation never strands you
+  without a working tunnel. With a chain active it rotates the exit hop and
+  keeps the first hop fixed. With a single endpoint it restarts the same route
+  once for a fresh session.
 - **Search and favorites.** The search box filters by server name, address or
   protocol. The star on a row pins it to the top of the list.
 - **Latency.** The speedometer icon on each row measures TCP connect time to the

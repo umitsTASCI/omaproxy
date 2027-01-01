@@ -337,5 +337,8 @@
   "chain.flow_title": "Active route",
   "tools.ping_summary": "%1 of %2 servers tested",
   "error.tun_conflict": "Another VPN or TUN tunnel is already active. Disconnect it or switch OmaProxy to Proxy or Local mode.",
-  "error.port_in_use": "The local proxy port is already in use by another app (for example Throne). Close that app or choose another port in Settings."
+  "error.port_in_use": "The local proxy port is already in use by another app (for example Throne). Close that app or choose another port in Settings.",
+  "notice.ip_changed_to": "IP changed: %1",
+  "notice.ip_unchanged": "IP did not change — no other server gives a different exit IP.",
+  "notice.rotate_failed": "Could not change IP — other servers did not connect."
 }
