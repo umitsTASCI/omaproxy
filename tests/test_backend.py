@@ -277,6 +277,7 @@ class SingBoxConfigTests(unittest.TestCase):
         tun = inbounds["tun-in"]
         self.assertTrue(tun["auto_route"])
         self.assertTrue(tun["strict_route"])
+        self.assertEqual(tun["stack"], "gvisor")
         self.assertEqual(tun["interface_name"], "omaproxy0")
         self.assertIn("10.0.0.0/8", tun["route_exclude_address"])
         self.assertEqual(cfg["dns"]["final"], "dns-proxy")
@@ -844,6 +845,154 @@ class StateAndSystemTests(unittest.TestCase):
             self.assertTrue(res2["ok"], res2)
             self.assertFalse(res2["runtime"]["running"])
             self.assertEqual(res2["runtime"]["error"], "no_internet")
+        finally:
+            (
+                backend.engine_info, backend.run_cmd, backend.subprocess.Popen,
+                backend.apply_system_proxy, backend.cleanup_system_proxy,
+                backend.stop_process, backend.pid_matches, backend.probe_tunnel,
+            ) = originals
+
+    def test_auto_insecure_profile_is_narrow(self):
+        custom = backend.normalize_profile({
+            "type": "vless",
+            "server": "155.117.141.17",
+            "server_port": 1270,
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "tls": {"enabled": True, "server_name": "m.youtube.com"},
+        })
+        mismatch = (
+            "ERROR tls: failed to verify certificate: x509: certificate is valid "
+            "for xmfhlpy.com, www.xmfhlpy.com, not m.youtube.com"
+        )
+        self.assertIs(backend.auto_insecure_profile([custom], mismatch), custom)
+        self.assertEqual(backend.cert_mismatch_target(mismatch), "m.youtube.com")
+        self.assertIsNone(backend.auto_insecure_profile(
+            [custom], "x509: certificate is valid for xmfhlpy.com, not other.example"))
+        self.assertIsNone(backend.auto_insecure_profile(
+            [custom], "x509: certificate signed by unknown authority"))
+        self.assertIsNone(backend.auto_insecure_profile(
+            [custom], "x509: certificate has expired or is not yet valid"))
+        default_sni = backend.normalize_profile({
+            "type": "vless",
+            "server": "example.com",
+            "server_port": 443,
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "tls": {"enabled": True},
+        })
+        self.assertIsNone(backend.auto_insecure_profile(
+            [default_sni], "x509: certificate is valid for other.com, not example.com"))
+        already = json.loads(json.dumps(custom))
+        already["tls"]["insecure"] = True
+        self.assertIsNone(backend.auto_insecure_profile([already], mismatch))
+
+    def test_up_retries_with_insecure_for_custom_disguise_sni(self):
+        profile = backend.normalize_profile({
+            "type": "vless",
+            "server": "155.117.141.17",
+            "server_port": 1270,
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "tls": {"enabled": True, "server_name": "m.youtube.com"},
+        })
+        profile["id"] = "p-sni"
+        profile["name"] = "SNI"
+        self.save_profiles([profile], {"active_profile": "p-sni", "mode": "proxy", "port": 2099})
+        originals = (
+            backend.engine_info, backend.run_cmd, backend.subprocess.Popen,
+            backend.apply_system_proxy, backend.cleanup_system_proxy,
+            backend.stop_process, backend.pid_matches, backend.probe_tunnel,
+        )
+        starts = []
+        probes = {"count": 0}
+
+        class FakeProc:
+            pid = 8081
+
+            def poll(self):
+                return None
+
+        def fake_popen(*args, **kwargs):
+            starts.append(1)
+            out = kwargs.get("stdout")
+            if out is not None and len(starts) == 1:
+                out.write(
+                    b"ERROR tls: failed to verify certificate: x509: certificate is valid "
+                    b"for xmfhlpy.com, www.xmfhlpy.com, not m.youtube.com\n"
+                )
+                out.flush()
+            return FakeProc()
+
+        def fake_probe(port, timeout=14.0):
+            probes["count"] += 1
+            if probes["count"] == 1:
+                return False, "HTTP/1.1 502 Bad Gateway"
+            return True, ""
+
+        backend.engine_info = lambda: {"installed": True, "path": "/usr/bin/sing-box", "version": "", "tun_capable": False}
+        backend.run_cmd = lambda args, timeout=8, env=None: type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+        backend.subprocess.Popen = fake_popen
+        backend.apply_system_proxy = lambda port: True
+        backend.cleanup_system_proxy = lambda: None
+        backend.stop_process = lambda state=None: None
+        backend.pid_matches = lambda pid: pid == 8081
+        backend.probe_tunnel = fake_probe
+        try:
+            res = backend.cmd_up("{}")
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(res["runtime"]["running"])
+            self.assertEqual(res["runtime"]["pid"], 8081)
+            self.assertEqual(len(starts), 2)
+            self.assertEqual(probes["count"], 2)
+            saved = backend.load_config()
+            saved_profile = next(item for item in saved["profiles"] if item["id"] == "p-sni")
+            self.assertTrue(saved_profile["tls"]["insecure"])
+            sb_cfg = json.loads(backend.SB_CONFIG.read_text())
+            self.assertTrue(sb_cfg["outbounds"][0]["tls"]["insecure"])
+        finally:
+            (
+                backend.engine_info, backend.run_cmd, backend.subprocess.Popen,
+                backend.apply_system_proxy, backend.cleanup_system_proxy,
+                backend.stop_process, backend.pid_matches, backend.probe_tunnel,
+            ) = originals
+
+    def test_up_reports_port_in_use(self):
+        p1 = self.profile("p-one", "One")
+        self.save_profiles([p1], {"active_profile": "p-one", "mode": "proxy", "port": 2080})
+        originals = (
+            backend.engine_info, backend.run_cmd, backend.subprocess.Popen,
+            backend.apply_system_proxy, backend.cleanup_system_proxy,
+            backend.stop_process, backend.pid_matches, backend.probe_tunnel,
+        )
+
+        class DeadProc:
+            pid = 8082
+
+            def poll(self):
+                return 1
+
+        def fake_popen(*args, **kwargs):
+            out = kwargs.get("stdout")
+            if out is not None:
+                out.write(
+                    b"FATAL start service: start inbound/mixed[mixed-in]: listen tcp "
+                    b"127.0.0.1:2080: bind: address already in use\n"
+                )
+                out.flush()
+            return DeadProc()
+
+        backend.engine_info = lambda: {"installed": True, "path": "/usr/bin/sing-box", "version": "", "tun_capable": False}
+        backend.run_cmd = lambda args, timeout=8, env=None: type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+        backend.subprocess.Popen = fake_popen
+        backend.apply_system_proxy = lambda port: True
+        backend.cleanup_system_proxy = lambda: None
+        backend.stop_process = lambda state=None: None
+        backend.pid_matches = lambda pid: False
+        backend.probe_tunnel = lambda port, timeout=14.0: (True, "")
+        try:
+            res = backend.cmd_up("{}")
+            self.assertTrue(res["ok"], res)
+            self.assertFalse(res["runtime"]["running"])
+            self.assertEqual(res["runtime"]["error"], "port_in_use")
+            self.assertIn("address already in use", res["runtime"]["error_detail"])
         finally:
             (
                 backend.engine_info, backend.run_cmd, backend.subprocess.Popen,

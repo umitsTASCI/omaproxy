@@ -1123,7 +1123,11 @@ def build_singbox_config(profile, mode, port, chain_profile=None, routing=None, 
             "mtu": mtu,
             "auto_route": True,
             "strict_route": True,
-            "stack": "system",
+            # The gVisor stack handles TCP/UDP entirely in userspace. The
+            # "system" stack left locally generated TCP connections stuck on
+            # this kernel (the app showed connected while browsers timed out),
+            # while DNS and the local mixed probe still worked.
+            "stack": "gvisor",
             "route_exclude_address": list(TUN_EXCLUDE),
         })
 
@@ -1350,18 +1354,62 @@ def probe_http_connect(port, host, target_port, timeout):
         return False, str(exc)[:120]
 
 
-def probe_tunnel(port, timeout=9.0):
+def probe_tunnel(port, timeout=14.0):
     deadline = time.time() + timeout
     last = "no probe response"
-    for host in ("www.gstatic.com", "cp.cloudflare.com"):
+    for host in ("www.gstatic.com", "cp.cloudflare.com", "www.google.com"):
         if time.time() >= deadline:
             break
         remaining = deadline - time.time()
-        ok, detail = probe_http_connect(port, host, 80, min(6.0, max(0.8, remaining)))
+        ok, detail = probe_http_connect(port, host, 80, min(8.0, max(0.8, remaining)))
         if ok:
             return True, ""
         last = detail or last
     return False, last
+
+
+def cert_mismatch_target(text):
+    """Return the host name a TLS certificate failed to match, if reported."""
+    low = (text or "").lower()
+    for pattern in (
+        r"certificate is valid for [^\n]*?, not ([^\s,]+)",
+        r"certificate is not valid for any names, but wanted to match ([^\s,]+)",
+    ):
+        match = re.search(pattern, low)
+        if match:
+            return match.group(1).strip().rstrip(".")
+    return ""
+
+
+def auto_insecure_profile(profiles, detail):
+    """Find the profile whose custom disguise SNI caused a cert name mismatch.
+
+    Providers that rely on a disguise SNI (for example m.youtube.com) present
+    the certificate of their real host, so the only way to connect is to skip
+    certificate verification like NetMod/Throne/v2rayN do globally. Keep this
+    narrow: only profiles where the user set an SNI that differs from the
+    server address and exactly matches the name reported by the certificate
+    error are downgraded. Default-SNI profiles and untrusted/expired
+    certificates still fail instead of silently losing verification.
+    """
+    target = cert_mismatch_target(detail)
+    if not target:
+        return None
+    for profile in profiles:
+        if not profile:
+            continue
+        tls = profile.get("tls") or {}
+        if not tls.get("enabled") or tls.get("insecure"):
+            continue
+        if (tls.get("reality") or {}).get("enabled"):
+            continue
+        sni = str(tls.get("server_name") or "").strip().lower().rstrip(".")
+        server = str(profile.get("server") or "").strip().lower().strip("[]").rstrip(".")
+        if not sni or not server or sni == server:
+            continue
+        if sni == target:
+            return profile
+    return None
 
 
 def remove_sb_config():
@@ -1649,72 +1697,103 @@ def cmd_up(overrides_arg):
         "bypass_ips": settings["bypass_ips"],
         "bypass_processes": settings["bypass_processes"],
     }
-    sb_cfg = build_singbox_config(
-        profile,
-        settings["mode"],
-        settings["port"],
-        chain,
-        routing=routing,
-        dns_server=settings["dns_server"],
-        dns_strategy=settings["dns_strategy"],
-        mtu=settings["mtu"],
-        clash_port=clash_port,
-    )
-    try:
-        atomic_write(SB_CONFIG, json.dumps(sb_cfg, ensure_ascii=False, indent=2) + "\n", 0o600)
-    except OSError as exc:
-        return fail("write_failed", str(exc))
 
-    check = run_cmd([engine["path"], "check", "-c", str(SB_CONFIG)], timeout=15)
-    if check is None or check.returncode != 0:
-        detail = ""
-        if check is not None:
-            detail = ((check.stderr or "") + "\n" + (check.stdout or "")).strip()
-        return fail("singbox_check_failed", detail or "sing-box check failed")
-
-    try:
-        log_fd = os.open(LOG_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.fchmod(log_fd, 0o600)
-        except OSError:
-            pass
-        log_handle = os.fdopen(log_fd, "wb")
-    except OSError as exc:
-        return fail("write_failed", str(exc))
-    try:
-        proc = subprocess.Popen(
-            [engine["path"], "run", "-c", str(SB_CONFIG)],
-            stdin=subprocess.DEVNULL,
-            stdout=log_handle,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-            close_fds=True,
-            cwd=str(STATE_DIR),
+    def launch_engine():
+        sb_cfg = build_singbox_config(
+            profile,
+            settings["mode"],
+            settings["port"],
+            chain,
+            routing=routing,
+            dns_server=settings["dns_server"],
+            dns_strategy=settings["dns_strategy"],
+            mtu=settings["mtu"],
+            clash_port=clash_port,
         )
-    except OSError as exc:
+        try:
+            atomic_write(SB_CONFIG, json.dumps(sb_cfg, ensure_ascii=False, indent=2) + "\n", 0o600)
+        except OSError as exc:
+            return None, fail("write_failed", str(exc))
+
+        check = run_cmd([engine["path"], "check", "-c", str(SB_CONFIG)], timeout=15)
+        if check is None or check.returncode != 0:
+            detail = ""
+            if check is not None:
+                detail = ((check.stderr or "") + "\n" + (check.stdout or "")).strip()
+            return None, fail("singbox_check_failed", detail or "sing-box check failed")
+
+        try:
+            log_fd = os.open(LOG_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.fchmod(log_fd, 0o600)
+            except OSError:
+                pass
+            log_handle = os.fdopen(log_fd, "wb")
+        except OSError as exc:
+            return None, fail("write_failed", str(exc))
+        try:
+            proc = subprocess.Popen(
+                [engine["path"], "run", "-c", str(SB_CONFIG)],
+                stdin=subprocess.DEVNULL,
+                stdout=log_handle,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                close_fds=True,
+                cwd=str(STATE_DIR),
+            )
+        except OSError as exc:
+            log_handle.close()
+            return None, fail("start_failed", str(exc))
         log_handle.close()
-        return fail("start_failed", str(exc))
-    log_handle.close()
 
-    deadline = time.time() + 1.2
-    while time.time() < deadline:
-        code = proc.poll()
-        if code is not None:
-            detail = read_log_tail(12)
-            return fail("start_failed", detail or f"sing-box exited with status {code}")
-        time.sleep(0.05)
+        deadline = time.time() + 1.2
+        while time.time() < deadline:
+            code = proc.poll()
+            if code is not None:
+                detail = read_log_tail(12)
+                low = detail.lower()
+                if "add route" in low and "file exists" in low:
+                    return None, fail("tun_conflict", detail)
+                if "address already in use" in low:
+                    return None, fail("port_in_use", detail)
+                return None, fail("start_failed", detail or f"sing-box exited with status {code}")
+            time.sleep(0.05)
+        return proc, None
 
-    # Running is not the same as working: a bad SNI, wrong credentials or a
-    # dead upstream leaves sing-box alive while every connection fails. Probe
-    # through the local mixed inbound before calling the tunnel connected.
-    healthy, probe_detail = probe_tunnel(settings["port"])
-    if not healthy:
+    fallback_done = False
+    while True:
+        proc, failure = launch_engine()
+        if failure is not None:
+            return failure
+
+        # Running is not the same as working: a bad SNI, wrong credentials or a
+        # dead upstream leaves sing-box alive while every connection fails. Probe
+        # through the local mixed inbound before calling the tunnel connected.
+        healthy, probe_detail = probe_tunnel(settings["port"])
+        if healthy:
+            break
         try:
             stop_process({"pid": proc.pid})
         except Exception:
             pass
         tail = read_log_tail(12)
         detail = tail or probe_detail or "tunnel probe failed"
+        if not fallback_done:
+            fallback_done = True
+            # The last log lines are often unrelated background traffic, so
+            # search the whole engine log for the certificate name mismatch.
+            try:
+                log_text = clean_log_text(
+                    LOG_FILE.read_text(encoding="utf-8", errors="replace")[-512000:]
+                )
+            except OSError:
+                log_text = ""
+            target = auto_insecure_profile([profile, chain], log_text or detail)
+            if target is not None:
+                target["tls"]["insecure"] = True
+                save_config(cfg)
+                clash_port = pick_free_port()
+                continue
         low = detail.lower()
         code = "tls_failed" if ("certificate" in low or "x509:" in low or "tls: failed" in low) else "no_internet"
         return fail(code, detail)

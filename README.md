@@ -305,14 +305,22 @@ with the configured DNS strategy.
 
 - **`TUN permission is missing`** — press **Grant TUN permission** (or run the
   `setcap` command above). If `sing-box` was updated, grant it again.
+- **`Another VPN or TUN tunnel is already active`** — another client (NetMod,
+  Throne, WireGuard, another VPN) currently owns a TUN interface and its routes.
+  Disconnect it first, or switch OmaProxy to **System proxy** / **Local only** so it
+  does not compete for the default route.
 - **`sing-box is not installed`** — install it from the popup or with
   `omarchy pkg add sing-box`.
 - **`tls_failed` / `no_internet` after connecting** — the engine started but the
   health probe through the local proxy could not reach the internet, so the engine
   was stopped. `tls_failed` means a certificate/SNI mismatch: fix the server name
-  (SNI) or enable *Skip certificate verification* in Edit. `no_internet` usually
-  means wrong credentials, a dead upstream or a missing route. The error box shows
-  the engine log tail.
+  (SNI) or enable *Skip certificate verification* in Edit. When a profile uses a
+  custom disguise SNI that differs from the server address (for example
+  `m.youtube.com`) and the server certificate names another host, OmaProxy retries
+  once with certificate verification skipped for that profile and saves the setting,
+  matching clients such as NetMod and Throne. `no_internet` usually means wrong
+  credentials, a dead upstream or a missing route. The error box shows the engine
+  log tail.
 - **Tunnel starts then stops (`engine_exited` / `start_failed`)** — open the popup;
   the last lines of `~/.local/state/omarchy-omaproxy/sing-box.log` are shown in the
   error box. Common causes: wrong UUID/password/SNI, server unreachable, or another
@@ -332,7 +340,14 @@ with the configured DNS strategy.
 - **Subscription import fails** — check that the URL starts with `http://` or
   `https://`, is reachable, and returns share links (plain or base64). A failed
   download leaves the saved profiles untouched.
-- **Port already in use** — change *Local proxy port* under Settings.
+- **Port already in use** — change *Local proxy port* under Settings. Throne also
+  listens on `127.0.0.1:2080` by default, so close it or pick another port for
+  OmaProxy.
+- **TUN connects but apps have no internet** — OmaProxy uses the gVisor TUN stack
+  because the system stack left local TCP connections stuck on some kernels. Make
+  sure another VPN's TUN interface (Throne, NetMod, WireGuard) is disconnected;
+  OmaProxy reports *Another VPN or TUN tunnel is already active* instead of
+  stealing its routes.
 
 ## Removal
 

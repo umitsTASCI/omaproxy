@@ -46,6 +46,8 @@ var ERROR_KEYS = {
   chain_missing: "error.chain_missing",
   engine_missing: "error.engine_missing",
   tun_cap_missing: "error.tun_cap_missing",
+  tun_conflict: "error.tun_conflict",
+  port_in_use: "error.port_in_use",
   singbox_check_failed: "error.singbox_check_failed",
   start_failed: "error.start_failed",
   engine_exited: "error.engine_exited",

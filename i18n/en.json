@@ -335,5 +335,7 @@
   "chain.need_servers": "Add at least two servers to build a chain.",
   "chain.first_hop": "First server (entry)",
   "chain.flow_title": "Active route",
-  "tools.ping_summary": "%1 of %2 servers tested"
+  "tools.ping_summary": "%1 of %2 servers tested",
+  "error.tun_conflict": "Another VPN or TUN tunnel is already active. Disconnect it or switch OmaProxy to Proxy or Local mode.",
+  "error.port_in_use": "The local proxy port is already in use by another app (for example Throne). Close that app or choose another port in Settings."
 }
